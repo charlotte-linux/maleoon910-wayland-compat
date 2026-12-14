@@ -63,6 +63,7 @@
 - **已实测系统**：
   - **Fedora 45 (`aarch64`, `/usr/lib64`)**：KDE Plasma 6.8 (Wayland) + Plasma Login Manager + Mesa 26.2 + libglvnd 1.7（完整实机通过）
   - **Debian 13 (`trixie`, `arm64`, `/usr/lib/aarch64-linux-gnu`)**：SDDM (X11) + KDE Plasma 6.3.6 (Wayland) + Mesa 25.0.7 + libglvnd 1.7（完整实机通过）
+  - **Debian Testing (`forky`, `arm64`, `/usr/lib/aarch64-linux-gnu`)**：SDDM (X11) + KDE Plasma 6.7.4 (Wayland) + Mesa 26.2.8 + libglvnd 1.7（完整实机通过）
 - **其他 aarch64 发行版（Ubuntu / Arch Linux ARM / openSUSE 等）**：需满足 `libglvnd` + **Mesa ≥ 21.2**（外部 GBM 后端插件接口）。`Makefile`、`install.sh` 及全部运行时脚本已将 `LIBDIR` 参数化（自动探测 `/usr/lib/aarch64-linux-gnu` 与 `/usr/lib64`，也支持 `LIBDIR=...` / `--libdir` 手动指定），并自动适配 Xorg 登录管理器与 KWin ≤ 6.3。
 
 ### 3. 图形栈与应用支持现状
