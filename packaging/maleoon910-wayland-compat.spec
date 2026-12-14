@@ -8,7 +8,7 @@
 %global _build_id_links none
 
 Name:           maleoon910-wayland-compat
-Version:        1.3.2
+Version:        1.3.3
 Release:        1%{?dist}
 Summary:        Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compatibility layer
 License:        MIT and Proprietary
@@ -194,6 +194,10 @@ fi
 %config(noreplace) /etc/profile.d/kwin-hisi-drm.sh
 
 %changelog
+* Mon Dec 14 2026 maleoon910-wayland-compat contributors - 1.3.3-1
+- Fix KWin 6.7.x (e.g. Debian Testing / Forky Plasma 6.7.4) falling back to QPainter software rendering on Maleoon 910 due to strict GLSL ES 3.00 shader compilation errors (P0008 unknown identifier 'GL_OES_standard_derivatives' in #if, and P0001 #extension directive after non-preprocessor tokens such as precision highp float).
+- Enhance m_glShaderSource in libEGL_maleoon910.so.0 for #version 300/310/320 es shaders to rewrite bare GL_OES_standard_derivatives in #if/#elif to defined(GL_OES_standard_derivatives) and hoist late #extension directives right after #version (mapping GL_OES_EGL_image_external -> GL_OES_EGL_image_external_essl3 and dropping core GL_OES_standard_derivatives).
+
 * Fri Dec 11 2026 maleoon910-wayland-compat contributors - 1.3.2-1
 - Add surgical DMA-BUF FBO implicit-sync workaround in libEGL_maleoon910.so.0: Huawei's /dev/hvgr0 + dpu_drm kernel driver does not attach a Linux dma_resv exclusive dma_fence to imported dpu_drm DMA-BUFs on glFlush(), causing Chromium / Electron / QtWebEngine (GbmSurfacelessWayland) to hand half-rendered tile buffers to KWin and produce partial-region UI flicker.
 - Track EGL_LINUX_DMA_BUF_EXT images -> textures/renderbuffers -> per-context FBOs (Knuth backward-shift sets, zero tombstones) and upgrade glFlush() to glFinish() ONLY when a DMA-BUF FBO was bound/rendered since the last finish (zero overhead for KWin read-only DMA-BUF compositing, PipeWire ScreenCast consumers, Firefox, Qt6, and GTK4; opt-out via MALEOON_NO_DMABUF_SYNC=1).
