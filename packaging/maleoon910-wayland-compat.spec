@@ -8,7 +8,7 @@
 %global _build_id_links none
 
 Name:           maleoon910-wayland-compat
-Version:        1.3.6
+Version:        1.3.7
 Release:        1%{?dist}
 Summary:        Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compatibility layer
 License:        MIT and Proprietary
@@ -194,6 +194,9 @@ fi
 %config(noreplace) /etc/profile.d/kwin-hisi-drm.sh
 
 %changelog
+* Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.7-1
+- Fix critical shared-library TLS corruption in RPM/distro builds (Makefile): unconditionally append `-fPIC -shared` after `$(CFLAGS)` for all `.so` targets. Previously, `CFLAGS ?= -O2 -fPIC` was overridden by Fedora's `RPM_OPT_FLAGS` (`redhat-hardened-cc1` defaults to `-fPIE`), causing gcc to emit local-exec `tpidr_el0` TLS accesses instead of dynamic `R_AARCH64_TLSDESC` relocations inside `libEGL_maleoon910.so.0` and overwriting host/glibc TLS on `dlopen()` (crashing `eglinfo` in `__vfscanf_internal` and risking TLS corruption in `kwin_wayland` / client processes).
+
 * Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.6-1
 - Align advertised EGL version to 1.5 in libEGL_maleoon910.so.0 (m_eglInitialize + m_eglQueryString(EGL_VERSION)) since all 10 EGL 1.5 core entry points are bridged and libGFX_hisi natively supports the prerequisite KHR/EXT extensions, allowing libepoxy to resolve core epoxy_eglWaitSync() for KWin 6 OffscreenQuickView (Overview / edge-snap Outline) and client explicit sync (wp_linux_drm_syncobj_v1) on Linux 6.x+.
 - Omit synchronous-blocking emulated EGL_ANDROID_native_fence_sync from EGL_EXTENSIONS and skip intermediate glFlush -> glFinish upgrades in Wayland KMS compositor processes (maleoon_is_wayland_compositor() in src/maleoon_proc.h, override via MALEOON_COMPOSITOR_NATIVE_FENCE=1), eliminating 10+ main-thread GPU stalls per Overview frame while preserving client-side native fence sync (Electron/Chromium) and compositor-side EGL_SYNC_NATIVE_FENCE_ANDROID fence imports.
