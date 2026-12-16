@@ -139,7 +139,8 @@ static uint32_t normalize_fmt(uint32_t fmt) {
     return fmt;
 }
 
-static struct maleoon_gbm_bo *wrap_hisi_bo(struct gbm_device *dev, void *hisi_bo, int owned_by_surface) {
+static struct maleoon_gbm_bo *wrap_hisi_bo(struct gbm_device *dev, void *hisi_bo,
+                                           int owned_by_surface, uint32_t requested_fmt) {
     if (!hisi_bo) return NULL;
     struct maleoon_gbm_bo *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
@@ -149,7 +150,14 @@ static struct maleoon_gbm_bo *wrap_hisi_bo(struct gbm_device *dev, void *hisi_bo
     w->base.v0.width = api->gbm_bo_get_width ? api->gbm_bo_get_width(hisi_bo) : 0;
     w->base.v0.height = api->gbm_bo_get_height ? api->gbm_bo_get_height(hisi_bo) : 0;
     w->base.v0.stride = api->gbm_bo_get_stride ? api->gbm_bo_get_stride(hisi_bo) : 0;
-    w->base.v0.format = api->gbm_bo_get_format ? normalize_fmt(api->gbm_bo_get_format(hisi_bo)) : 0;
+    /*
+     * libGFX_hisi's gbm_bo_create_with_modifiers() clobbers the BO's reported
+     * DRM fourcc (AR24/RA24/BA24 -> AB24, XR24/RX24/BX24 -> XB24), causing
+     * KWin ScreenCast and modifier-aware GBM callers to render in swapped R/B
+     * order and zero byte 3 (XB24). Preserve the canonical requested fourcc.
+     */
+    uint32_t hisi_fmt = api->gbm_bo_get_format ? normalize_fmt(api->gbm_bo_get_format(hisi_bo)) : 0;
+    w->base.v0.format = requested_fmt ? requested_fmt : hisi_fmt;
     if (api->gbm_bo_get_handle) w->base.v0.handle = api->gbm_bo_get_handle(hisi_bo);
     w->magic = MALEOON_GBM_BO_MAGIC;
     w->hisi_bo = hisi_bo;
@@ -250,7 +258,7 @@ static struct gbm_bo *m_bo_create(struct gbm_device *gbm, uint32_t width, uint32
         if (!hbo) hbo = call_hisi_bo_create(d->hisi_dev, width, height, fmt, usage);
     }
     if (!hbo) return NULL;
-    struct maleoon_gbm_bo *w = wrap_hisi_bo(gbm, hbo, 0);
+    struct maleoon_gbm_bo *w = wrap_hisi_bo(gbm, hbo, 0, fmt);
     if (!w) {
         if (api->gbm_bo_destroy) api->gbm_bo_destroy(hbo);
         return NULL;
@@ -263,6 +271,7 @@ static struct gbm_bo *m_bo_import(struct gbm_device *gbm, uint32_t type, void *b
     const struct hisi_gbm_api *api = gbm_api();
     if (!d || !d->hisi_dev || !api->gbm_bo_import || !buffer) return NULL;
     void *hbo = NULL;
+    uint32_t req_fmt = 0;
 
     /*
      * libGFX_hisi's gbm_bo_import(GBM_BO_IMPORT_FD_MODIFIER) explicitly rejects
@@ -273,6 +282,7 @@ static struct gbm_bo *m_bo_import(struct gbm_device *gbm, uint32_t type, void *b
     if (type == GBM_BO_IMPORT_FD_MODIFIER) {
         const struct maleoon_gbm_import_fd_modifier_data *md =
             (const struct maleoon_gbm_import_fd_modifier_data *)buffer;
+        req_fmt = normalize_fmt(md->format);
         if (md->num_fds == 1 && md->offsets[0] == 0 &&
             (md->modifier == DRM_FORMAT_MOD_LINEAR || md->modifier == DRM_FORMAT_MOD_INVALID)) {
             struct maleoon_gbm_import_fd_data fd_data;
@@ -280,7 +290,7 @@ static struct gbm_bo *m_bo_import(struct gbm_device *gbm, uint32_t type, void *b
             fd_data.width = md->width;
             fd_data.height = md->height;
             fd_data.stride = (uint32_t)md->strides[0];
-            fd_data.format = normalize_fmt(md->format);
+            fd_data.format = req_fmt;
             hbo = api->gbm_bo_import(d->hisi_dev, GBM_BO_IMPORT_FD, &fd_data, usage);
             if (maleoon_debug_enabled()) {
                 fprintf(stderr, "[GBM-MALEOON] bo_import FD_MODIFIER(mod=0x%llx) -> FD fallback %dx%d fmt=0x%x stride=%u -> %p\n",
@@ -290,7 +300,8 @@ static struct gbm_bo *m_bo_import(struct gbm_device *gbm, uint32_t type, void *b
         }
     } else if (type == GBM_BO_IMPORT_FD) {
         struct maleoon_gbm_import_fd_data fd_data = *(const struct maleoon_gbm_import_fd_data *)buffer;
-        fd_data.format = normalize_fmt(fd_data.format);
+        req_fmt = normalize_fmt(fd_data.format);
+        fd_data.format = req_fmt;
         hbo = api->gbm_bo_import(d->hisi_dev, GBM_BO_IMPORT_FD, &fd_data, usage);
     }
 
@@ -298,7 +309,7 @@ static struct gbm_bo *m_bo_import(struct gbm_device *gbm, uint32_t type, void *b
         hbo = api->gbm_bo_import(d->hisi_dev, type, buffer, usage);
     }
     if (!hbo) return NULL;
-    struct maleoon_gbm_bo *w = wrap_hisi_bo(gbm, hbo, 0);
+    struct maleoon_gbm_bo *w = wrap_hisi_bo(gbm, hbo, 0, req_fmt);
     if (!w) {
         if (api->gbm_bo_destroy) api->gbm_bo_destroy(hbo);
         return NULL;
@@ -465,7 +476,7 @@ static struct gbm_bo *m_surface_lock_front_buffer(struct gbm_surface *surf) {
         if (api->gbm_surface_release_buffer) api->gbm_surface_release_buffer(s->hisi_surf, hbo);
         return NULL;
     }
-    struct maleoon_gbm_bo *w = wrap_hisi_bo(surf->gbm, hbo, 1);
+    struct maleoon_gbm_bo *w = wrap_hisi_bo(surf->gbm, hbo, 1, s->base.v0.format);
     if (!w) {
         if (api->gbm_surface_release_buffer) api->gbm_surface_release_buffer(s->hisi_surf, hbo);
         return NULL;

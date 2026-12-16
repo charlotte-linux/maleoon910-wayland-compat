@@ -190,6 +190,7 @@ struct hisi_egl_api {
     void (*glDeleteTextures)(int, const unsigned int *);
     void (*glDeleteRenderbuffers)(int, const unsigned int *);
     void (*glDeleteFramebuffers)(int, const unsigned int *);
+    void (*glTexParameteri)(unsigned int, unsigned int, int);
     void (*glEGLImageTargetTexture2DOES)(unsigned int, void *);
     void (*glEGLImageTargetRenderbufferStorageOES)(unsigned int, void *);
 };
@@ -242,6 +243,7 @@ static void init_egl_api_once(void) {
     LOAD_SYM(glDeleteTextures);
     LOAD_SYM(glDeleteRenderbuffers);
     LOAD_SYM(glDeleteFramebuffers);
+    LOAD_SYM(glTexParameteri);
     LOAD_SYM(glEGLImageTargetTexture2DOES);
     LOAD_SYM(glEGLImageTargetRenderbufferStorageOES);
 #undef LOAD_SYM
@@ -484,10 +486,16 @@ static void *adapt_native_window(EGLDisplay dpy, void *native_win) {
  * DMA-BUF FBO upgrades to glFinish(). Set MALEOON_NO_DMABUF_SYNC=1 to disable.
  */
 #define EGL_LINUX_DMA_BUF_EXT_VAL            0x3270
+#define EGL_LINUX_DRM_FOURCC_EXT_VAL         0x3271
+#define DRM_FORMAT_XRGB8888_VAL              0x34325258U
+#define GL_VERSION_VAL                       0x1F02
 #define GL_TEXTURE_2D_VAL                    0x0DE1
 #define GL_TEXTURE_EXTERNAL_OES_VAL          0x8D65
 #define GL_TEXTURE_BINDING_2D_VAL            0x8069
 #define GL_TEXTURE_BINDING_EXTERNAL_OES_VAL  0x8D67
+#define GL_TEXTURE_SWIZZLE_A_VAL             0x8E45
+#define GL_ALPHA_VAL                         0x1906
+#define GL_ONE_VAL                           1
 #define GL_RENDERBUFFER_BINDING_VAL          0x8CA7
 #define GL_FRAMEBUFFER_VAL                   0x8D40
 #define GL_READ_FRAMEBUFFER_VAL              0x8CA8
@@ -569,10 +577,14 @@ static int u64_set_remove(struct dmabuf_u64_set *s, uint64_t k) {
 
 static pthread_mutex_t g_dmabuf_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct dmabuf_u64_set g_dmabuf_images;
+static struct dmabuf_u64_set g_xr24_images;
+static struct dmabuf_u64_set g_xr24_swizzled_tex;
 static struct dmabuf_u64_set g_dmabuf_textures;
 static struct dmabuf_u64_set g_dmabuf_rbos;
 static struct dmabuf_u64_set g_dmabuf_fbos;
 static int g_dmabuf_image_count = 0;
+static int g_xr24_image_count = 0;
+static int g_xr24_swizzled_tex_count = 0;
 static int g_dmabuf_tex_count = 0;
 static int g_dmabuf_rbo_count = 0;
 static int g_dmabuf_fbo_count = 0;
@@ -597,21 +609,46 @@ static inline uint64_t dmabuf_fbo_key(unsigned int fbo) {
     return k ? k : 1;
 }
 
-static void dmabuf_track_image_create(EGLImageKHR img) {
+static int dmabuf_attribs_is_xr24(const EGLint *attribs) {
+    if (!attribs) return 0;
+    for (int i = 0; attribs[i] != EGL_NONE && i < 64; i += 2) {
+        if (attribs[i] == EGL_LINUX_DRM_FOURCC_EXT_VAL) {
+            return ((uint32_t)attribs[i + 1] == DRM_FORMAT_XRGB8888_VAL);
+        }
+    }
+    return 0;
+}
+
+static int current_ctx_supports_tex_swizzle(const struct hisi_egl_api *api) {
+    if (!api->glGetString) return 0;
+    const char *ver = (const char *)api->glGetString(GL_VERSION_VAL);
+    return (ver && strstr(ver, "OpenGL ES 3.") != NULL);
+}
+
+static void dmabuf_track_image_create(EGLImageKHR img, int is_xr24) {
     if (!img || img == EGL_NO_IMAGE) return;
     pthread_mutex_lock(&g_dmabuf_lock);
     if (u64_set_insert(&g_dmabuf_images, (uint64_t)(uintptr_t)img)) {
         __atomic_add_fetch(&g_dmabuf_image_count, 1, __ATOMIC_RELEASE);
+    }
+    if (is_xr24 && u64_set_insert(&g_xr24_images, (uint64_t)(uintptr_t)img)) {
+        __atomic_add_fetch(&g_xr24_image_count, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_dmabuf_lock);
 }
 
 static void dmabuf_track_image_destroy(EGLImageKHR img) {
     if (!img || img == EGL_NO_IMAGE) return;
-    if (__atomic_load_n(&g_dmabuf_image_count, __ATOMIC_ACQUIRE) == 0) return;
+    if (__atomic_load_n(&g_dmabuf_image_count, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&g_xr24_image_count, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
     pthread_mutex_lock(&g_dmabuf_lock);
     if (u64_set_remove(&g_dmabuf_images, (uint64_t)(uintptr_t)img)) {
         __atomic_sub_fetch(&g_dmabuf_image_count, 1, __ATOMIC_RELEASE);
+    }
+    if (u64_set_remove(&g_xr24_images, (uint64_t)(uintptr_t)img)) {
+        __atomic_sub_fetch(&g_xr24_image_count, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_dmabuf_lock);
 }
@@ -619,7 +656,11 @@ static void dmabuf_track_image_destroy(EGLImageKHR img) {
 static void m_glEGLImageTargetTexture2DOES(unsigned int target, void *image) {
     const struct hisi_egl_api *api = egl_api();
     if (api->glEGLImageTargetTexture2DOES) api->glEGLImageTargetTexture2DOES(target, image);
-    if (!image || __atomic_load_n(&g_dmabuf_image_count, __ATOMIC_ACQUIRE) == 0 || !api->glGetIntegerv) return;
+    if (!image || !api->glGetIntegerv) return;
+    if (__atomic_load_n(&g_dmabuf_image_count, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&g_xr24_swizzled_tex_count, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
 
     unsigned int binding_pname = 0;
     if (target == GL_TEXTURE_2D_VAL) binding_pname = GL_TEXTURE_BINDING_2D_VAL;
@@ -630,6 +671,7 @@ static void m_glEGLImageTargetTexture2DOES(unsigned int target, void *image) {
     api->glGetIntegerv(binding_pname, &tex);
     if (tex <= 0) return;
 
+    int swizzle_action = 0; /* 1 = force GL_ONE (XR24), -1 = restore GL_ALPHA */
     pthread_mutex_lock(&g_dmabuf_lock);
     if (u64_set_has(&g_dmabuf_images, (uint64_t)(uintptr_t)image)) {
         if (u64_set_insert(&g_dmabuf_textures, (uint64_t)(unsigned int)tex)) {
@@ -640,7 +682,32 @@ static void m_glEGLImageTargetTexture2DOES(unsigned int target, void *image) {
             __atomic_sub_fetch(&g_dmabuf_tex_count, 1, __ATOMIC_RELEASE);
         }
     }
+    if (target == GL_TEXTURE_2D_VAL) {
+        uint64_t tkey = dmabuf_fbo_key((unsigned int)tex);
+        if (u64_set_has(&g_xr24_images, (uint64_t)(uintptr_t)image)) {
+            swizzle_action = 1;
+            if (u64_set_insert(&g_xr24_swizzled_tex, tkey)) {
+                __atomic_add_fetch(&g_xr24_swizzled_tex_count, 1, __ATOMIC_RELEASE);
+            }
+        } else if (u64_set_remove(&g_xr24_swizzled_tex, tkey)) {
+            __atomic_sub_fetch(&g_xr24_swizzled_tex_count, 1, __ATOMIC_RELEASE);
+            swizzle_action = -1;
+        }
+    }
     pthread_mutex_unlock(&g_dmabuf_lock);
+
+    /*
+     * libGFX_hisi samples DRM_FORMAT_XRGB8888 (XR24) DMA-BUF EGLImages using
+     * the undefined X byte as alpha (returning A=0 when X=0) instead of forcing
+     * A=1.0 per EGL_EXT_image_dma_buf_import. In premultiplied-alpha compositors
+     * and Qt6 Scene Graph / DropShadow, A=0 turns blending into additive src+dst
+     * (2x overexposed white thumbnails with missing shadows). Force SWIZZLE_A=1
+     * on GLES 3.0+ textures bound to XR24 images and restore GL_ALPHA on reuse.
+     */
+    if (swizzle_action != 0 && api->glTexParameteri && current_ctx_supports_tex_swizzle(api)) {
+        api->glTexParameteri(GL_TEXTURE_2D_VAL, GL_TEXTURE_SWIZZLE_A_VAL,
+                             swizzle_action > 0 ? GL_ONE_VAL : GL_ALPHA_VAL);
+    }
 }
 
 static void m_glEGLImageTargetRenderbufferStorageOES(unsigned int target, void *image) {
@@ -743,11 +810,18 @@ static void m_glBindFramebuffer(unsigned int target, unsigned int fbo) {
 }
 
 static void m_glDeleteTextures(int n, const unsigned int *textures) {
-    if (n > 0 && textures && __atomic_load_n(&g_dmabuf_tex_count, __ATOMIC_ACQUIRE) > 0) {
+    if (n > 0 && textures &&
+        (__atomic_load_n(&g_dmabuf_tex_count, __ATOMIC_ACQUIRE) > 0 ||
+         __atomic_load_n(&g_xr24_swizzled_tex_count, __ATOMIC_ACQUIRE) > 0)) {
         pthread_mutex_lock(&g_dmabuf_lock);
         for (int i = 0; i < n; i++) {
-            if (textures[i] != 0 && u64_set_remove(&g_dmabuf_textures, (uint64_t)textures[i])) {
-                __atomic_sub_fetch(&g_dmabuf_tex_count, 1, __ATOMIC_RELEASE);
+            if (textures[i] != 0) {
+                if (u64_set_remove(&g_dmabuf_textures, (uint64_t)textures[i])) {
+                    __atomic_sub_fetch(&g_dmabuf_tex_count, 1, __ATOMIC_RELEASE);
+                }
+                if (u64_set_remove(&g_xr24_swizzled_tex, dmabuf_fbo_key(textures[i]))) {
+                    __atomic_sub_fetch(&g_xr24_swizzled_tex_count, 1, __ATOMIC_RELEASE);
+                }
             }
         }
         pthread_mutex_unlock(&g_dmabuf_lock);
@@ -1681,7 +1755,7 @@ static EGLImageKHR m_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum t
     void *real_buf = (target == EGL_NATIVE_PIXMAP_KHR) ? unwrap_maleoon_gbm_bo(buffer) : buffer;
     EGLImageKHR img = api->eglCreateImageKHR ? api->eglCreateImageKHR(dpy, ctx, target, real_buf, attribs) : EGL_NO_IMAGE;
     if (img != EGL_NO_IMAGE && target == EGL_LINUX_DMA_BUF_EXT_VAL) {
-        dmabuf_track_image_create(img);
+        dmabuf_track_image_create(img, dmabuf_attribs_is_xr24(attribs));
     }
     return img;
 }

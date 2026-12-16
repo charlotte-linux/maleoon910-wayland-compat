@@ -8,7 +8,7 @@
 %global _build_id_links none
 
 Name:           maleoon910-wayland-compat
-Version:        1.3.4
+Version:        1.3.5
 Release:        1%{?dist}
 Summary:        Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compatibility layer
 License:        MIT and Proprietary
@@ -194,6 +194,11 @@ fi
 %config(noreplace) /etc/profile.d/kwin-hisi-drm.sh
 
 %changelog
+* Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.5-1
+- Fix overexposed bright-white / washed-out KDE Plasma taskbar window thumbnails (PipeWire ScreenCast) with missing drop shadows and swapped R/B colors on both Linux 5.10 and 6.18:
+  - Preserve the canonical caller-requested DRM fourcc in hisi-dpu_gbm.so (wrap_hisi_bo across m_bo_create / m_bo_import / m_surface_lock_front_buffer), working around libGFX_hisi.so.0.8.0's gbm_bo_create_with_modifiers() clobbering gbm_bo_get_format() to AB24 (for AR24/RA24/BA24) or XB24 (for XR24/RX24/BX24), which caused KWin ScreenCast FBOs to render in swapped RGBx layout with byte 3 zeroed.
+  - Track DRM_FORMAT_XRGB8888 (XR24) EGL_LINUX_DMA_BUF_EXT images in libEGL_maleoon910.so.0 and apply GL_TEXTURE_SWIZZLE_A = GL_ONE on GL_TEXTURE_2D targets in GLES 3.0+ contexts (restoring GL_ALPHA per context+texID when reused for non-XR24 images), working around libGFX_hisi sampling XR24 DMA-BUFs with A=0 instead of A=1.0 (which turned Qt6 DropShadow premultiplied blending into additive 2x overexposure).
+
 * Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.4-1
 - Add Linux 6.0+ kernel sync_file-backed EGL_ANDROID_native_fence_sync emulation in libEGL_maleoon910.so.0:
   - Modern Chromium / Electron (GbmSurfacelessWayland + SkiaOutputDeviceBufferQueue) skips per-frame glFlush() on single-context UI frames when EGL_ANDROID_native_fence_sync is absent, bypassing v1.3.2's glFlush -> glFinish sync and causing partial-region UI flicker on fast KMS drivers such as Linux 6.18 charlotte-dpu.
