@@ -90,4 +90,62 @@ static inline int maleoon_is_xserver_process(void) {
     return 0;
 }
 
+static inline int maleoon_match_compositor_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    const char *base = strrchr(name, '/');
+    if (base) name = base + 1;
+    return strcmp(name, "kwin_wayland") == 0 ||
+           strcmp(name, "kwin_wayland_wrapper") == 0 ||
+           strcmp(name, "gnome-shell") == 0 ||
+           strcmp(name, "sway") == 0 ||
+           strcmp(name, "hyprland") == 0 ||
+           strcmp(name, "Hyprland") == 0 ||
+           strcmp(name, "weston") == 0 ||
+           strcmp(name, "labwc") == 0 ||
+           strcmp(name, "wayfire") == 0 ||
+           strcmp(name, "river") == 0 ||
+           strcmp(name, "niri") == 0 ||
+           strcmp(name, "cage") == 0 ||
+           strcmp(name, "gamescope") == 0;
+}
+
+/*
+ * Wayland KMS compositors render internal swapchains (Overview, OffscreenData,
+ * Blur, scanout) on the same /dev/hvgr0 GPU and already issue a single
+ * glFinish() before scanout / PipeWire screencast when native fences are
+ * absent. Advertising our synchronous-blocking EGL_ANDROID_native_fence_sync
+ * emulation or upgrading every intermediate glFlush() to glFinish() inside the
+ * compositor turns each Overview frame into 10+ main-thread GPU stalls.
+ * Set MALEOON_COMPOSITOR_NATIVE_FENCE=1 to override for debugging.
+ */
+static inline int maleoon_is_wayland_compositor(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+
+    const char *force = getenv("MALEOON_COMPOSITOR_NATIVE_FENCE");
+    if (force && strcmp(force, "1") == 0) {
+        __atomic_store_n(&cached, 0, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    if (maleoon_match_compositor_name(program_invocation_short_name)) {
+        __atomic_store_n(&cached, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+
+    char exe[256];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        if (maleoon_match_compositor_name(exe)) {
+            __atomic_store_n(&cached, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+
+    __atomic_store_n(&cached, 0, __ATOMIC_RELAXED);
+    return 0;
+}
+
 #endif

@@ -66,6 +66,7 @@ typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 #define EGL_BAD_ATTRIBUTE               0x3004
 #define EGL_BAD_DISPLAY                 0x3008
 #define EGL_BAD_PARAMETER               0x300C
+#define EGL_VERSION                     0x3054
 #define EGL_EXTENSIONS                  0x3055
 #define EGL_SYNC_STATUS_KHR             0x30F1
 #define EGL_SIGNALED_KHR                0x30F2
@@ -152,6 +153,7 @@ struct upstream_wl_egl_window {
 struct hisi_egl_api {
     __eglMustCastToProperFunctionPointerType (*eglGetProcAddress)(const char *);
     EGLDisplay (*eglGetDisplay)(void *);
+    EGLBoolean (*eglInitialize)(EGLDisplay, EGLint *, EGLint *);
     EGLBoolean (*eglTerminate)(EGLDisplay);
     const char *(*eglQueryString)(EGLDisplay, EGLint);
     EGLBoolean (*eglChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
@@ -209,6 +211,7 @@ static void init_egl_api_once(void) {
 #define LOAD_SYM(field) *(void **)(&g_api.field) = dlsym(h, #field)
     LOAD_SYM(eglGetProcAddress);
     LOAD_SYM(eglGetDisplay);
+    LOAD_SYM(eglInitialize);
     LOAD_SYM(eglTerminate);
     LOAD_SYM(eglQueryString);
     LOAD_SYM(eglChooseConfig);
@@ -590,6 +593,7 @@ static int g_dmabuf_rbo_count = 0;
 static int g_dmabuf_fbo_count = 0;
 static __thread int tls_dmabuf_fbo_bound = 0;
 static __thread int tls_dmabuf_fbo_dirty = 0;
+static __thread uint64_t tls_finish_seq = 0;
 
 static int dmabuf_sync_enabled(void) {
     static int cached = -1;
@@ -602,11 +606,15 @@ static int dmabuf_sync_enabled(void) {
     return v;
 }
 
-static inline uint64_t dmabuf_fbo_key(unsigned int fbo) {
-    EGLContext ctx = (g_exports && g_exports->getCurrentContext) ? g_exports->getCurrentContext() : NULL;
+static inline uint64_t dmabuf_fbo_key_for_ctx(EGLContext ctx, unsigned int fbo) {
     uint64_t c = (uint64_t)(uintptr_t)ctx;
     uint64_t k = (c << 21) ^ (c >> 11) ^ (uint64_t)fbo;
     return k ? k : 1;
+}
+
+static inline uint64_t dmabuf_fbo_key(unsigned int fbo) {
+    EGLContext ctx = (g_exports && g_exports->getCurrentContext) ? g_exports->getCurrentContext() : NULL;
+    return dmabuf_fbo_key_for_ctx(ctx, fbo);
 }
 
 static int dmabuf_attribs_is_xr24(const EGLint *attribs) {
@@ -860,9 +868,12 @@ static void m_glDeleteFramebuffers(int n, const unsigned int *fbos) {
 
 static void m_glFlush(void) {
     const struct hisi_egl_api *api = egl_api();
-    if ((tls_dmabuf_fbo_dirty || tls_dmabuf_fbo_bound) && dmabuf_sync_enabled() && api->glFinish) {
+    if (!maleoon_is_wayland_compositor() &&
+        (tls_dmabuf_fbo_dirty || tls_dmabuf_fbo_bound) &&
+        dmabuf_sync_enabled() && api->glFinish) {
         tls_dmabuf_fbo_dirty = 0;
         api->glFinish();
+        tls_finish_seq++;
         if (maleoon_debug_enabled()) {
             static int logged = 0;
             if (__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED) == 0) {
@@ -877,7 +888,10 @@ static void m_glFlush(void) {
 static void m_glFinish(void) {
     tls_dmabuf_fbo_dirty = 0;
     const struct hisi_egl_api *api = egl_api();
-    if (api->glFinish) api->glFinish();
+    if (api->glFinish) {
+        api->glFinish();
+        tls_finish_seq++;
+    }
 }
 
 static EGLBoolean m_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
@@ -885,11 +899,24 @@ static EGLBoolean m_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface r
     if (tls_dmabuf_fbo_dirty && dmabuf_sync_enabled() && api->glFinish) {
         tls_dmabuf_fbo_dirty = 0;
         api->glFinish();
+        tls_finish_seq++;
     }
     EGLBoolean ok = api->eglMakeCurrent ? api->eglMakeCurrent(dpy, draw, read, ctx) : EGL_FALSE;
     if (ok) {
         tls_dmabuf_fbo_bound = 0;
         tls_dmabuf_fbo_dirty = 0;
+        if (ctx != EGL_NO_CONTEXT &&
+            __atomic_load_n(&g_dmabuf_fbo_count, __ATOMIC_ACQUIRE) > 0 &&
+            api->glGetIntegerv) {
+            int fbo = 0;
+            api->glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_VAL, &fbo);
+            if (fbo > 0) {
+                uint64_t fkey = dmabuf_fbo_key_for_ctx(ctx, (unsigned int)fbo);
+                pthread_mutex_lock(&g_dmabuf_lock);
+                tls_dmabuf_fbo_bound = u64_set_has(&g_dmabuf_fbos, fkey);
+                pthread_mutex_unlock(&g_dmabuf_lock);
+            }
+        }
     }
     return ok;
 }
@@ -926,6 +953,8 @@ struct maleoon_native_sync {
     int is_import;
     int fd;
     int waited;
+    pthread_t creator_tid;
+    uint64_t create_finish_seq;
     EGLSyncKHR inner;
 };
 
@@ -991,10 +1020,60 @@ static struct maleoon_native_sync *nsync_alloc(void) {
     return NULL;
 }
 
+static EGLBoolean m_eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor) {
+    const struct hisi_egl_api *api = egl_api();
+    if (!api->eglInitialize) return EGL_FALSE;
+    EGLint maj = 0, min = 0;
+    EGLBoolean ok = api->eglInitialize(dpy, &maj, &min);
+    if (ok) {
+        /*
+         * All 10 EGL 1.5 core entry points (GetPlatformDisplay,
+         * CreatePlatform{Window,Pixmap}Surface, {Create,Destroy}Image,
+         * {Create,Destroy,ClientWait,Wait,GetSyncAttrib}Sync) are bridged here,
+         * and libGFX_hisi natively supports EGL_KHR_create_context,
+         * EGL_EXT_create_context_robustness, EGL_KHR_surfaceless_context,
+         * EGL_KHR_gl_colorspace, EGL_KHR_fence_sync and EGL_KHR_wait_sync.
+         * Advertise EGL 1.5 so libepoxy resolves core EGL 1.5 functions such as
+         * eglWaitSync() (required by KWin 6's EGLNativeFence::waitSync() for
+         * OffscreenQuickView Overview/Outline and explicit-sync DMA-BUFs).
+         */
+        if (maj == 1 && min == 4) min = 5;
+        if (major) *major = maj;
+        if (minor) *minor = min;
+    }
+    return ok;
+}
+
 static const char *m_eglQueryString(EGLDisplay dpy, EGLint name) {
     const struct hisi_egl_api *api = egl_api();
     const char *s = api->eglQueryString ? api->eglQueryString(dpy, name) : NULL;
-    if (!s || name != EGL_EXTENSIONS || dpy == EGL_NO_DISPLAY || !native_fence_supported()) return s;
+    if (!s || dpy == EGL_NO_DISPLAY) return s;
+
+    if (name == EGL_VERSION) {
+        if (strncmp(s, "1.4", 3) == 0 && (s[3] == '\0' || s[3] == ' ')) {
+            static pthread_mutex_t vmu = PTHREAD_MUTEX_INITIALIZER;
+            static char vbuf[128] = {0};
+            pthread_mutex_lock(&vmu);
+            if (!vbuf[0]) {
+                snprintf(vbuf, sizeof(vbuf), "1.5%s", s + 3);
+            }
+            pthread_mutex_unlock(&vmu);
+            return vbuf;
+        }
+        return s;
+    }
+
+    /*
+     * Advertise EGL_ANDROID_native_fence_sync to Wayland/GBM clients (so
+     * Chromium/Electron GbmSurfacelessWayland flushes per-frame DMA-BUFs), but
+     * omit it from Wayland KMS compositors' extension string: our export path
+     * is synchronous-blocking, which causes KWin Overview/OffscreenData to
+     * stall its main thread 10+ times/frame and bypass its single pre-scanout
+     * glFinish(). m_eglCreateSyncKHR + m_eglWaitSync still accept imported
+     * EGL_SYNC_NATIVE_FENCE_ANDROID fds unconditionally so client explicit
+     * sync (wp_linux_drm_syncobj_v1) continues to work in compositors.
+     */
+    if (name != EGL_EXTENSIONS || !native_fence_supported() || maleoon_is_wayland_compositor()) return s;
 
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static char *cached_src = NULL;
@@ -1046,6 +1125,8 @@ static EGLSyncKHR m_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint 
             s->fd = in_fd;
         } else {
             s->is_import = 0;
+            s->creator_tid = pthread_self();
+            s->create_finish_seq = tls_finish_seq;
             s->inner = api->eglCreateSyncKHR ? api->eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL) : EGL_NO_SYNC;
             if (!s->inner) {
                 pthread_mutex_lock(&g_nsync_lock);
@@ -1196,6 +1277,8 @@ static EGLBoolean m_eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint 
 
 static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
     int is_ours = 0, is_import = 0, fd = -1, waited = 0;
+    pthread_t creator_tid = 0;
+    uint64_t create_finish_seq = 0;
     EGLSyncKHR inner = EGL_NO_SYNC;
     pthread_mutex_lock(&g_nsync_lock);
     struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
@@ -1204,6 +1287,8 @@ static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
         is_import = s->is_import;
         fd = s->fd;
         waited = s->waited;
+        creator_tid = s->creator_tid;
+        create_finish_seq = s->create_finish_seq;
         inner = s->inner;
     }
     pthread_mutex_unlock(&g_nsync_lock);
@@ -1215,11 +1300,18 @@ static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
         return (fd >= 0) ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
     }
     if (!waited) {
-        const struct hisi_egl_api *api = egl_api();
-        if (inner && api->eglClientWaitSyncKHR) {
-            api->eglClientWaitSyncKHR(dpy, inner, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
-        } else if (api->glFinish) {
-            api->glFinish();
+        int already_finished = (pthread_equal(pthread_self(), creator_tid) &&
+                                tls_finish_seq != create_finish_seq);
+        if (!already_finished) {
+            const struct hisi_egl_api *api = egl_api();
+            EGLint wres = 0;
+            if (inner && api->eglClientWaitSyncKHR) {
+                wres = api->eglClientWaitSyncKHR(dpy, inner, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
+            }
+            if (wres != EGL_CONDITION_SATISFIED_KHR && api->glFinish) {
+                api->glFinish();
+                tls_finish_seq++;
+            }
         }
         pthread_mutex_lock(&g_nsync_lock);
         s = nsync_from_handle_locked(sync);
@@ -2092,6 +2184,7 @@ static const struct { const char *name; void *fn; } g_proc_overrides[] = {
     { "glGetGraphicsResetStatusEXT",       (void *)m_glGetGraphicsResetStatus },
     { "glGetGraphicsResetStatusARB",       (void *)m_glGetGraphicsResetStatus },
     /* EGL shims, EGL 1.5 bridges & device extensions */
+    { "eglInitialize",                     (void *)m_eglInitialize },
     { "eglTerminate",                      (void *)m_eglTerminate },
     { "eglQueryString",                    (void *)m_eglQueryString },
     { "eglMakeCurrent",                    (void *)m_eglMakeCurrent },

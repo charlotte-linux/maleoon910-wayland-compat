@@ -29,7 +29,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+
+/* ==================== 5.10 vendor hisi-dpu kernel check ==================== */
+static int kernel_needs_hisi_dpu_margin(void) {
+    /*
+     * The 3000-6000 us KWIN_DRM_OVERRIDE_SAFETY_MARGIN workaround is only
+     * needed for Huawei's vendor 5.10 hisi-dpu/dkmd async commit pipeline.
+     * Linux 6.x+ / charlotte-dpu uses direct atomic/cmdlist commits and runs
+     * cleanly with KWin's native safety margin without sacrificing up to 6 ms
+     * of per-frame compositing budget.
+     */
+    if (access("/sys/module/charlotte_dpu_drm", F_OK) == 0) return 0;
+    struct utsname u;
+    if (uname(&u) == 0) {
+        char *end = NULL;
+        long maj = strtol(u.release, &end, 10);
+        if (end != u.release && maj >= 6) return 0;
+    }
+    return 1;
+}
 
 /* ==================== KWin >= 6.4 version check (future-proof for Plasma 7+) ==================== */
 static int kwin_needs_margin(void) {
@@ -374,6 +394,7 @@ int main(void) {
     if (access("/dev/hvgr0", F_OK) != 0) return 0;
     const char *existing = getenv("KWIN_DRM_OVERRIDE_SAFETY_MARGIN");
     if (existing && existing[0]) return 0;
+    if (!kernel_needs_hisi_dpu_margin()) return 0;
     if (!kwin_needs_margin()) return 0;
 
     struct conn_set connected;

@@ -8,7 +8,7 @@
 %global _build_id_links none
 
 Name:           maleoon910-wayland-compat
-Version:        1.3.5
+Version:        1.3.6
 Release:        1%{?dist}
 Summary:        Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compatibility layer
 License:        MIT and Proprietary
@@ -194,6 +194,12 @@ fi
 %config(noreplace) /etc/profile.d/kwin-hisi-drm.sh
 
 %changelog
+* Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.6-1
+- Align advertised EGL version to 1.5 in libEGL_maleoon910.so.0 (m_eglInitialize + m_eglQueryString(EGL_VERSION)) since all 10 EGL 1.5 core entry points are bridged and libGFX_hisi natively supports the prerequisite KHR/EXT extensions, allowing libepoxy to resolve core epoxy_eglWaitSync() for KWin 6 OffscreenQuickView (Overview / edge-snap Outline) and client explicit sync (wp_linux_drm_syncobj_v1) on Linux 6.x+.
+- Omit synchronous-blocking emulated EGL_ANDROID_native_fence_sync from EGL_EXTENSIONS and skip intermediate glFlush -> glFinish upgrades in Wayland KMS compositor processes (maleoon_is_wayland_compositor() in src/maleoon_proc.h, override via MALEOON_COMPOSITOR_NATIVE_FENCE=1), eliminating 10+ main-thread GPU stalls per Overview frame while preserving client-side native fence sync (Electron/Chromium) and compositor-side EGL_SYNC_NATIVE_FENCE_ANDROID fence imports.
+- Fix m_eglMakeCurrent() to restore tls_dmabuf_fbo_bound for the newly current EGLContext (querying GL_DRAW_FRAMEBUFFER_BINDING against ctx directly before libglvnd updates TLS), deduplicate redundant glFinish() + eglClientWaitSyncKHR() waits in m_eglDupNativeFenceFDANDROID() via tls_finish_seq, and fall back to glFinish() if eglClientWaitSyncKHR() does not return EGL_CONDITION_SATISFIED_KHR.
+- Restrict 90-maleoon910-kwin-margin (KWIN_DRM_OVERRIDE_SAFETY_MARGIN) to vendor 5.10 hisi-dpu kernels (bypassing on Linux 6.x+ / charlotte_dpu_drm so KWin keeps its native DRM safety margin and full compositing budget), and update maleoon910-verify accordingly.
+
 * Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.5-1
 - Fix overexposed bright-white / washed-out KDE Plasma taskbar window thumbnails (PipeWire ScreenCast) with missing drop shadows and swapped R/B colors on both Linux 5.10 and 6.18:
   - Preserve the canonical caller-requested DRM fourcc in hisi-dpu_gbm.so (wrap_hisi_bo across m_bo_create / m_bo_import / m_surface_lock_front_buffer), working around libGFX_hisi.so.0.8.0's gbm_bo_create_with_modifiers() clobbering gbm_bo_get_format() to AB24 (for AR24/RA24/BA24) or XB24 (for XR24/RX24/BX24), which caused KWin ScreenCast FBOs to render in swapped RGBx layout with byte 3 zeroed.

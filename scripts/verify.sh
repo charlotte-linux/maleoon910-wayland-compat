@@ -107,7 +107,24 @@ if _kwin_info="$(maleoon_detect_kwin_version "" 2>/dev/null)"; then
             warn "KWin ${_kv} <= 6.3 detected without AMS shim or KWIN_DRM_NO_AMS=1 (hisi-dpu IN_FORMATS bug may cause black screen)"
         fi
     elif [ "$_kmaj" -gt 6 ] 2>/dev/null || { [ "$_kmaj" -eq 6 ] 2>/dev/null && [ "$_kmin" -ge 4 ] 2>/dev/null; }; then
-        if [ -x /usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin ]; then
+        _krel="$(uname -r)"
+        _kmaj_kern="${_krel%%.*}"
+        if [ -d /sys/module/charlotte_dpu_drm ] || [ "${_kmaj_kern:-0}" -ge 6 ] 2>/dev/null; then
+            if [ -x /usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin ]; then
+                _gen_out="$(KWIN_DRM_OVERRIDE_SAFETY_MARGIN= /usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin 2>/dev/null || true)"
+                if [ -z "$_gen_out" ]; then
+                    if [ -z "${KWIN_DRM_OVERRIDE_SAFETY_MARGIN:-}" ]; then
+                        pass "KWin ${_kv} >= 6.4 on Linux ${_krel} using native DRM safety margin (5.10 hisi-dpu override bypassed)"
+                    else
+                        pass "KWin ${_kv} >= 6.4 safety-margin override disabled for Linux ${_krel} (takes effect on next login)"
+                    fi
+                else
+                    warn "KWin ${_kv} >= 6.4 safety-margin generator unexpectedly emitted '${_gen_out}' on Linux ${_krel}"
+                fi
+            else
+                pass "KWin ${_kv} >= 6.4 on Linux ${_krel} using native DRM safety margin"
+            fi
+        elif [ -x /usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin ]; then
             _gen_out="$(/usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin 2>/dev/null || true)"
             if [ -n "${KWIN_DRM_OVERRIDE_SAFETY_MARGIN:-}" ]; then
                 pass "KWin ${_kv} >= 6.4 running with KWIN_DRM_OVERRIDE_SAFETY_MARGIN=${KWIN_DRM_OVERRIDE_SAFETY_MARGIN} (60+ FPS hisi-dpu pacing)"
