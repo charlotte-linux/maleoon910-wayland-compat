@@ -20,12 +20,14 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #define MALEOON_LOG_TAG "GLVND-MALEOON"
@@ -60,10 +62,25 @@ typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 #define EGL_NO_IMAGE                    ((EGLImage)0)
 #define EGL_NO_SYNC                     ((EGLSync)0)
 #define EGL_NONE                        0x3038
+#define EGL_BAD_ALLOC                   0x3003
 #define EGL_BAD_ATTRIBUTE               0x3004
 #define EGL_BAD_DISPLAY                 0x3008
 #define EGL_BAD_PARAMETER               0x300C
 #define EGL_EXTENSIONS                  0x3055
+#define EGL_SYNC_STATUS_KHR             0x30F1
+#define EGL_SIGNALED_KHR                0x30F2
+#define EGL_UNSIGNALED_KHR              0x30F3
+#define EGL_TIMEOUT_EXPIRED_KHR         0x30F5
+#define EGL_CONDITION_SATISFIED_KHR     0x30F6
+#define EGL_SYNC_TYPE_KHR               0x30F7
+#define EGL_SYNC_CONDITION_KHR          0x30F8
+#define EGL_SYNC_FENCE_KHR              0x30F9
+#define EGL_SYNC_FLUSH_COMMANDS_BIT_KHR 0x0001
+#define EGL_FOREVER_KHR                 0xFFFFFFFFFFFFFFFFULL
+#define EGL_SYNC_NATIVE_FENCE_ANDROID          0x3144
+#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID       0x3145
+#define EGL_SYNC_NATIVE_FENCE_SIGNALED_ANDROID 0x3146
+#define EGL_NO_NATIVE_FENCE_FD_ANDROID         (-1)
 #define EGL_OPENGL_ES_API               0x30A0
 #define EGL_CONTEXT_CLIENT_VERSION      0x3098
 #define EGL_CONTEXT_MAJOR_VERSION       0x3098
@@ -136,6 +153,7 @@ struct hisi_egl_api {
     __eglMustCastToProperFunctionPointerType (*eglGetProcAddress)(const char *);
     EGLDisplay (*eglGetDisplay)(void *);
     EGLBoolean (*eglTerminate)(EGLDisplay);
+    const char *(*eglQueryString)(EGLDisplay, EGLint);
     EGLBoolean (*eglChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
     EGLContext (*eglCreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
     EGLBoolean (*eglBindAPI)(EGLenum);
@@ -157,6 +175,9 @@ struct hisi_egl_api {
     void (*wl_egl_window_resize)(void *, int, int, int, int);
     void (*wl_egl_window_destroy)(void *);
     void *(*gbm_create_device)(int);
+    void *(*gbm_bo_create)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
+    int (*gbm_bo_get_fd)(void *);
+    void (*gbm_bo_destroy)(void *);
     const unsigned char *(*glGetString)(unsigned int);
     void (*glShaderSource)(unsigned int, int, const char *const *, const int *);
     unsigned int (*glGetGraphicsResetStatus)(void);
@@ -188,6 +209,7 @@ static void init_egl_api_once(void) {
     LOAD_SYM(eglGetProcAddress);
     LOAD_SYM(eglGetDisplay);
     LOAD_SYM(eglTerminate);
+    LOAD_SYM(eglQueryString);
     LOAD_SYM(eglChooseConfig);
     LOAD_SYM(eglCreateContext);
     LOAD_SYM(eglBindAPI);
@@ -205,6 +227,9 @@ static void init_egl_api_once(void) {
     LOAD_SYM(wl_egl_window_resize);
     LOAD_SYM(wl_egl_window_destroy);
     LOAD_SYM(gbm_create_device);
+    LOAD_SYM(gbm_bo_create);
+    LOAD_SYM(gbm_bo_get_fd);
+    LOAD_SYM(gbm_bo_destroy);
     LOAD_SYM(glGetString);
     LOAD_SYM(glShaderSource);
     LOAD_SYM(glGetGraphicsResetStatus);
@@ -783,12 +808,352 @@ static void m_glFinish(void) {
 
 static EGLBoolean m_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     const struct hisi_egl_api *api = egl_api();
+    if (tls_dmabuf_fbo_dirty && dmabuf_sync_enabled() && api->glFinish) {
+        tls_dmabuf_fbo_dirty = 0;
+        api->glFinish();
+    }
     EGLBoolean ok = api->eglMakeCurrent ? api->eglMakeCurrent(dpy, draw, read, ctx) : EGL_FALSE;
     if (ok) {
         tls_dmabuf_fbo_bound = 0;
         tls_dmabuf_fbo_dirty = 0;
     }
     return ok;
+}
+
+/* ==================== EGL_ANDROID_native_fence_sync (Linux 6.0+ kernel sync_file) ==================== */
+/*
+ * Modern Chromium / Electron (GbmSurfacelessWayland + SkiaOutputDeviceBufferQueue)
+ * skips per-frame glFlush() on single-context UI frames when EGL_ANDROID_native_fence_sync
+ * is absent, handing unsynchronized DMA-BUFs to KWin. When the running kernel supports
+ * DMA_BUF_IOCTL_EXPORT_SYNC_FILE (Linux 6.0+, e.g. 6.18 charlotte-dpu), we probe once at
+ * startup to obtain an immutable signaled anon_inode:sync_file fd (dma_fence_get_stub())
+ * and advertise EGL_ANDROID_native_fence_sync:
+ *  - Export sync: wraps a real libGFX_hisi EGL_SYNC_FENCE_KHR; eglDupNativeFenceFDANDROID
+ *    waits on GPU completion (EGL_SYNC_FLUSH_COMMANDS_BIT_KHR) before returning a dup of
+ *    the kernel signaled sync_file fd (passes poll, SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE,
+ *    DMA_BUF_IOCTL_IMPORT_SYNC_FILE, and KMS IN_FENCE_FD cleanly).
+ *  - Import sync: takes ownership of the caller's sync_file fd and waits via poll().
+ * On Linux 5.10 (ENOTTY), the probe leaves g_signaled_sync_fd = -1 and the extension is
+ * cleanly omitted (zero risk of non-sync_file fd errors in KWin/Chromium).
+ */
+struct maleoon_dma_buf_export_sync_file {
+    uint32_t flags;
+    int32_t fd;
+};
+#define MALEOON_DMA_BUF_SYNC_READ              (1U << 0)
+#define MALEOON_DMA_BUF_IOCTL_EXPORT_SYNC_FILE _IOWR('b', 2, struct maleoon_dma_buf_export_sync_file)
+
+#define MALEOON_NATIVE_SYNC_MAGIC 0x4D414C454F4E5359ULL /* "MALEONSY" */
+#define NATIVE_SYNC_SLOTS 256
+
+struct maleoon_native_sync {
+    uint64_t magic;
+    int in_use;
+    int is_import;
+    int fd;
+    int waited;
+    EGLSyncKHR inner;
+};
+
+static pthread_mutex_t g_nsync_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct maleoon_native_sync g_nsync_pool[NATIVE_SYNC_SLOTS];
+static int g_signaled_sync_fd = -1;
+static pthread_once_t g_sync_fd_once = PTHREAD_ONCE_INIT;
+
+static void init_signaled_sync_fd_once(void) {
+    if (!dmabuf_sync_enabled()) return;
+    const struct hisi_egl_api *api = egl_api();
+    if (!api->gbm_bo_create || !api->gbm_bo_get_fd || !api->gbm_bo_destroy) return;
+    void *gdev = get_default_hisi_gbm_dev();
+    if (!gdev) return;
+
+    void *bo = api->gbm_bo_create(gdev, 4, 4, 0x34325241U /* AR24 */, 5U /* SCANOUT|RENDERING */);
+    if (!bo) bo = api->gbm_bo_create(gdev, 4, 4, 0x34325241U, 4U /* RENDERING */);
+    if (!bo) return;
+
+    int dmabuf_fd = api->gbm_bo_get_fd(bo);
+    if (dmabuf_fd >= 0) {
+        struct maleoon_dma_buf_export_sync_file req = { MALEOON_DMA_BUF_SYNC_READ, -1 };
+        if (ioctl(dmabuf_fd, MALEOON_DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &req) == 0 && req.fd >= 0) {
+            g_signaled_sync_fd = req.fd;
+            if (maleoon_debug_enabled()) {
+                fprintf(stderr, "[GLVND-MALEOON] Kernel sync_file export OK (fd=%d); advertising EGL_ANDROID_native_fence_sync\n",
+                        req.fd);
+            }
+        }
+        close(dmabuf_fd);
+    }
+    api->gbm_bo_destroy(bo);
+}
+
+static inline int native_fence_supported(void) {
+    pthread_once(&g_sync_fd_once, init_signaled_sync_fd_once);
+    return g_signaled_sync_fd >= 0;
+}
+
+static struct maleoon_native_sync *nsync_from_handle_locked(EGLSyncKHR h) {
+    if (!h || h == EGL_NO_SYNC) return NULL;
+    uintptr_t p = (uintptr_t)h;
+    uintptr_t lo = (uintptr_t)&g_nsync_pool[0];
+    uintptr_t hi = (uintptr_t)&g_nsync_pool[NATIVE_SYNC_SLOTS];
+    if (p < lo || p >= hi || ((p - lo) % sizeof(struct maleoon_native_sync)) != 0) return NULL;
+    struct maleoon_native_sync *s = (struct maleoon_native_sync *)h;
+    return (s->magic == MALEOON_NATIVE_SYNC_MAGIC && s->in_use) ? s : NULL;
+}
+
+static struct maleoon_native_sync *nsync_alloc(void) {
+    pthread_mutex_lock(&g_nsync_lock);
+    for (int i = 0; i < NATIVE_SYNC_SLOTS; i++) {
+        if (!g_nsync_pool[i].in_use) {
+            memset(&g_nsync_pool[i], 0, sizeof(g_nsync_pool[i]));
+            g_nsync_pool[i].magic = MALEOON_NATIVE_SYNC_MAGIC;
+            g_nsync_pool[i].in_use = 1;
+            g_nsync_pool[i].fd = -1;
+            pthread_mutex_unlock(&g_nsync_lock);
+            return &g_nsync_pool[i];
+        }
+    }
+    pthread_mutex_unlock(&g_nsync_lock);
+    return NULL;
+}
+
+static const char *m_eglQueryString(EGLDisplay dpy, EGLint name) {
+    const struct hisi_egl_api *api = egl_api();
+    const char *s = api->eglQueryString ? api->eglQueryString(dpy, name) : NULL;
+    if (!s || name != EGL_EXTENSIONS || dpy == EGL_NO_DISPLAY || !native_fence_supported()) return s;
+
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static char *cached_src = NULL;
+    static char *patched = NULL;
+    pthread_mutex_lock(&mu);
+    if (strstr(s, "EGL_ANDROID_native_fence_sync") == NULL) {
+        if (!patched || !cached_src || strcmp(cached_src, s) != 0) {
+            size_t len = strlen(s) + 40;
+            char *ns = strdup(s);
+            char *np = (char *)malloc(len);
+            if (ns && np) {
+                snprintf(np, len, "%s EGL_ANDROID_native_fence_sync", s);
+                free(cached_src);
+                free(patched);
+                cached_src = ns;
+                patched = np;
+            } else {
+                free(ns);
+                free(np);
+            }
+        }
+    }
+    const char *ret = (patched && cached_src && strcmp(cached_src, s) == 0) ? patched : s;
+    pthread_mutex_unlock(&mu);
+    return ret;
+}
+
+static EGLSyncKHR m_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint *attribs) {
+    const struct hisi_egl_api *api = egl_api();
+    if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && native_fence_supported()) {
+        int in_fd = EGL_NO_NATIVE_FENCE_FD_ANDROID;
+        if (attribs) {
+            for (int i = 0; attribs[i] != EGL_NONE && i < 32; i += 2) {
+                if (attribs[i] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID) {
+                    in_fd = attribs[i + 1];
+                } else {
+                    if (g_exports) g_exports->setEGLError(EGL_BAD_ATTRIBUTE);
+                    return EGL_NO_SYNC;
+                }
+            }
+        }
+        struct maleoon_native_sync *s = nsync_alloc();
+        if (!s) {
+            if (g_exports) g_exports->setEGLError(EGL_BAD_ALLOC);
+            return EGL_NO_SYNC;
+        }
+        if (in_fd >= 0) {
+            s->is_import = 1;
+            s->fd = in_fd;
+        } else {
+            s->is_import = 0;
+            s->inner = api->eglCreateSyncKHR ? api->eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL) : EGL_NO_SYNC;
+            if (!s->inner) {
+                pthread_mutex_lock(&g_nsync_lock);
+                s->in_use = 0;
+                s->magic = 0;
+                pthread_mutex_unlock(&g_nsync_lock);
+                return EGL_NO_SYNC;
+            }
+        }
+        return (EGLSyncKHR)s;
+    }
+    return api->eglCreateSyncKHR ? api->eglCreateSyncKHR(dpy, type, attribs) : EGL_NO_SYNC;
+}
+
+static EGLBoolean m_eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKHR sync) {
+    int is_ours = 0, is_import = 0, fd = -1;
+    EGLSyncKHR inner = EGL_NO_SYNC;
+    pthread_mutex_lock(&g_nsync_lock);
+    struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
+    if (s) {
+        is_ours = 1;
+        is_import = s->is_import;
+        fd = s->fd;
+        inner = s->inner;
+        s->in_use = 0;
+        s->magic = 0;
+    }
+    pthread_mutex_unlock(&g_nsync_lock);
+    if (is_ours) {
+        const struct hisi_egl_api *api = egl_api();
+        if (is_import && fd >= 0) close(fd);
+        if (inner && api->eglDestroySyncKHR) api->eglDestroySyncKHR(dpy, inner);
+        return EGL_TRUE;
+    }
+    const struct hisi_egl_api *api = egl_api();
+    return api->eglDestroySyncKHR ? api->eglDestroySyncKHR(dpy, sync) : EGL_FALSE;
+}
+
+static EGLint m_eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {
+    int is_ours = 0, is_import = 0, fd = -1;
+    EGLSyncKHR inner = EGL_NO_SYNC;
+    pthread_mutex_lock(&g_nsync_lock);
+    struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
+    if (s) {
+        is_ours = 1;
+        is_import = s->is_import;
+        fd = s->fd;
+        inner = s->inner;
+    }
+    pthread_mutex_unlock(&g_nsync_lock);
+    if (is_ours) {
+        if (is_import) {
+            if (fd < 0) return EGL_CONDITION_SATISFIED_KHR;
+            struct pollfd pfd = { fd, POLLIN, 0 };
+            int tmo = (timeout == EGL_FOREVER_KHR) ? -1
+                      : (timeout / 1000000ULL > 2147483647ULL ? 2147483647 : (int)(timeout / 1000000ULL));
+            return (poll(&pfd, 1, tmo) > 0) ? EGL_CONDITION_SATISFIED_KHR : EGL_TIMEOUT_EXPIRED_KHR;
+        }
+        const struct hisi_egl_api *api = egl_api();
+        EGLint res = (inner && api->eglClientWaitSyncKHR)
+                     ? api->eglClientWaitSyncKHR(dpy, inner, flags, timeout)
+                     : EGL_CONDITION_SATISFIED_KHR;
+        if (res == EGL_CONDITION_SATISFIED_KHR) {
+            pthread_mutex_lock(&g_nsync_lock);
+            s = nsync_from_handle_locked(sync);
+            if (s) s->waited = 1;
+            pthread_mutex_unlock(&g_nsync_lock);
+            tls_dmabuf_fbo_dirty = 0;
+        }
+        return res;
+    }
+    const struct hisi_egl_api *api = egl_api();
+    return api->eglClientWaitSyncKHR ? api->eglClientWaitSyncKHR(dpy, sync, flags, timeout) : 0;
+}
+
+static EGLint m_eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags) {
+    int is_ours = 0, is_import = 0, fd = -1;
+    EGLSyncKHR inner = EGL_NO_SYNC;
+    pthread_mutex_lock(&g_nsync_lock);
+    struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
+    if (s) {
+        is_ours = 1;
+        is_import = s->is_import;
+        fd = s->fd;
+        inner = s->inner;
+    }
+    pthread_mutex_unlock(&g_nsync_lock);
+    if (is_ours) {
+        if (is_import) {
+            if (fd >= 0) {
+                struct pollfd pfd = { fd, POLLIN, 0 };
+                poll(&pfd, 1, 5000);
+            }
+            return EGL_TRUE;
+        }
+        const struct hisi_egl_api *api = egl_api();
+        return (inner && api->eglWaitSyncKHR) ? api->eglWaitSyncKHR(dpy, inner, flags) : EGL_TRUE;
+    }
+    const struct hisi_egl_api *api = egl_api();
+    return api->eglWaitSyncKHR ? api->eglWaitSyncKHR(dpy, sync, flags) : 0;
+}
+
+static EGLBoolean m_eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attribute, EGLint *value) {
+    int is_ours = 0, is_import = 0, fd = -1, waited = 0;
+    EGLSyncKHR inner = EGL_NO_SYNC;
+    pthread_mutex_lock(&g_nsync_lock);
+    struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
+    if (s) {
+        is_ours = 1;
+        is_import = s->is_import;
+        fd = s->fd;
+        waited = s->waited;
+        inner = s->inner;
+    }
+    pthread_mutex_unlock(&g_nsync_lock);
+    if (is_ours) {
+        if (!value) {
+            if (g_exports) g_exports->setEGLError(EGL_BAD_PARAMETER);
+            return EGL_FALSE;
+        }
+        if (attribute == EGL_SYNC_TYPE_KHR) {
+            *value = EGL_SYNC_NATIVE_FENCE_ANDROID;
+            return EGL_TRUE;
+        }
+        if (attribute == EGL_SYNC_CONDITION_KHR) {
+            *value = EGL_SYNC_NATIVE_FENCE_SIGNALED_ANDROID;
+            return EGL_TRUE;
+        }
+        if (attribute == EGL_SYNC_STATUS_KHR) {
+            if (is_import) {
+                struct pollfd pfd = { fd, POLLIN, 0 };
+                *value = (fd < 0 || poll(&pfd, 1, 0) > 0) ? EGL_SIGNALED_KHR : EGL_UNSIGNALED_KHR;
+                return EGL_TRUE;
+            }
+            if (waited) {
+                *value = EGL_SIGNALED_KHR;
+                return EGL_TRUE;
+            }
+            const struct hisi_egl_api *api = egl_api();
+            return (inner && api->eglGetSyncAttribKHR) ? api->eglGetSyncAttribKHR(dpy, inner, attribute, value) : EGL_FALSE;
+        }
+        if (g_exports) g_exports->setEGLError(EGL_BAD_ATTRIBUTE);
+        return EGL_FALSE;
+    }
+    const struct hisi_egl_api *api = egl_api();
+    return api->eglGetSyncAttribKHR ? api->eglGetSyncAttribKHR(dpy, sync, attribute, value) : EGL_FALSE;
+}
+
+static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
+    int is_ours = 0, is_import = 0, fd = -1, waited = 0;
+    EGLSyncKHR inner = EGL_NO_SYNC;
+    pthread_mutex_lock(&g_nsync_lock);
+    struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
+    if (s) {
+        is_ours = 1;
+        is_import = s->is_import;
+        fd = s->fd;
+        waited = s->waited;
+        inner = s->inner;
+    }
+    pthread_mutex_unlock(&g_nsync_lock);
+    if (!is_ours) {
+        if (g_exports) g_exports->setEGLError(EGL_BAD_PARAMETER);
+        return EGL_NO_NATIVE_FENCE_FD_ANDROID;
+    }
+    if (is_import) {
+        return (fd >= 0) ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
+    }
+    if (!waited) {
+        const struct hisi_egl_api *api = egl_api();
+        if (inner && api->eglClientWaitSyncKHR) {
+            api->eglClientWaitSyncKHR(dpy, inner, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
+        } else if (api->glFinish) {
+            api->glFinish();
+        }
+        pthread_mutex_lock(&g_nsync_lock);
+        s = nsync_from_handle_locked(sync);
+        if (s) s->waited = 1;
+        pthread_mutex_unlock(&g_nsync_lock);
+        tls_dmabuf_fbo_dirty = 0;
+    }
+    return (g_signaled_sync_fd >= 0) ? fcntl(g_signaled_sync_fd, F_DUPFD_CLOEXEC, 0) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
 }
 
 /* ==================== GLES2 shims (dispatched via libGLdispatch) ==================== */
@@ -1335,29 +1700,24 @@ static EGLBoolean m_eglDestroyImage(EGLDisplay dpy, EGLImage img) {
 
 static EGLSync m_eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib *attribs) {
     EGLint buf[64];
-    const struct hisi_egl_api *api = egl_api();
-    return api->eglCreateSyncKHR ? api->eglCreateSyncKHR(dpy, type, convert_attribs(attribs, buf, 64)) : EGL_NO_SYNC;
+    return m_eglCreateSyncKHR(dpy, type, convert_attribs(attribs, buf, 64));
 }
 
 static EGLBoolean m_eglDestroySync(EGLDisplay dpy, EGLSync sync) {
-    const struct hisi_egl_api *api = egl_api();
-    return api->eglDestroySyncKHR ? api->eglDestroySyncKHR(dpy, sync) : EGL_FALSE;
+    return m_eglDestroySyncKHR(dpy, sync);
 }
 
 static EGLint m_eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout) {
-    const struct hisi_egl_api *api = egl_api();
-    return api->eglClientWaitSyncKHR ? api->eglClientWaitSyncKHR(dpy, sync, flags, timeout) : 0;
+    return m_eglClientWaitSyncKHR(dpy, sync, flags, timeout);
 }
 
 static EGLBoolean m_eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
-    const struct hisi_egl_api *api = egl_api();
-    return api->eglWaitSyncKHR ? (api->eglWaitSyncKHR(dpy, sync, flags) ? EGL_TRUE : EGL_FALSE) : EGL_FALSE;
+    return m_eglWaitSyncKHR(dpy, sync, flags) ? EGL_TRUE : EGL_FALSE;
 }
 
 static EGLBoolean m_eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib *value) {
-    const struct hisi_egl_api *api = egl_api();
     EGLint v = 0;
-    if (api->eglGetSyncAttribKHR && api->eglGetSyncAttribKHR(dpy, sync, attribute, &v)) {
+    if (m_eglGetSyncAttribKHR(dpy, sync, attribute, &v)) {
         if (value) *value = (EGLAttrib)v;
         return EGL_TRUE;
     }
@@ -1496,6 +1856,7 @@ enum {
     DI_eglClientWaitSyncKHR,
     DI_eglWaitSyncKHR,
     DI_eglGetSyncAttribKHR,
+    DI_eglDupNativeFenceFDANDROID,
     DI_eglCreatePlatformWindowSurfaceEXT,
     DI_eglQueryDmaBufFormatsEXT,
     DI_eglQueryDmaBufModifiersEXT,
@@ -1546,6 +1907,10 @@ static EGLint disp_eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags)
 static EGLBoolean disp_eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attr, EGLint *val) {
     EGLBoolean (*fn)(EGLDisplay, EGLSyncKHR, EGLint, EGLint *) = fetch_dpy_fn(dpy, DI_eglGetSyncAttribKHR);
     return fn ? fn(dpy, sync, attr, val) : EGL_FALSE;
+}
+static EGLint disp_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
+    EGLint (*fn)(EGLDisplay, EGLSyncKHR) = fetch_dpy_fn(dpy, DI_eglDupNativeFenceFDANDROID);
+    return fn ? fn(dpy, sync) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
 }
 static EGLSurface disp_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig cfg, void *win, const EGLint *attr) {
     EGLSurface (*fn)(EGLDisplay, EGLConfig, void *, const EGLint *) = fetch_dpy_fn(dpy, DI_eglCreatePlatformWindowSurfaceEXT);
@@ -1604,6 +1969,7 @@ static const struct { const char *name; void *stub; int idx; } g_disp_table[] = 
     { "eglClientWaitSyncKHR",              (void *)disp_eglClientWaitSyncKHR,              DI_eglClientWaitSyncKHR },
     { "eglWaitSyncKHR",                    (void *)disp_eglWaitSyncKHR,                    DI_eglWaitSyncKHR },
     { "eglGetSyncAttribKHR",               (void *)disp_eglGetSyncAttribKHR,               DI_eglGetSyncAttribKHR },
+    { "eglDupNativeFenceFDANDROID",        (void *)disp_eglDupNativeFenceFDANDROID,        DI_eglDupNativeFenceFDANDROID },
     { "eglCreatePlatformWindowSurfaceEXT", (void *)disp_eglCreatePlatformWindowSurfaceEXT, DI_eglCreatePlatformWindowSurfaceEXT },
     { "eglQueryDmaBufFormatsEXT",          (void *)disp_eglQueryDmaBufFormatsEXT,          DI_eglQueryDmaBufFormatsEXT },
     { "eglQueryDmaBufModifiersEXT",        (void *)disp_eglQueryDmaBufModifiersEXT,        DI_eglQueryDmaBufModifiersEXT },
@@ -1653,6 +2019,7 @@ static const struct { const char *name; void *fn; } g_proc_overrides[] = {
     { "glGetGraphicsResetStatusARB",       (void *)m_glGetGraphicsResetStatus },
     /* EGL shims, EGL 1.5 bridges & device extensions */
     { "eglTerminate",                      (void *)m_eglTerminate },
+    { "eglQueryString",                    (void *)m_eglQueryString },
     { "eglMakeCurrent",                    (void *)m_eglMakeCurrent },
     { "eglChooseConfig",                   (void *)m_eglChooseConfig },
     { "eglCreateContext",                  (void *)m_eglCreateContext },
@@ -1669,6 +2036,12 @@ static const struct { const char *name; void *fn; } g_proc_overrides[] = {
     { "eglClientWaitSync",                 (void *)m_eglClientWaitSync },
     { "eglWaitSync",                       (void *)m_eglWaitSync },
     { "eglGetSyncAttrib",                  (void *)m_eglGetSyncAttrib },
+    { "eglCreateSyncKHR",                  (void *)m_eglCreateSyncKHR },
+    { "eglDestroySyncKHR",                 (void *)m_eglDestroySyncKHR },
+    { "eglClientWaitSyncKHR",              (void *)m_eglClientWaitSyncKHR },
+    { "eglWaitSyncKHR",                    (void *)m_eglWaitSyncKHR },
+    { "eglGetSyncAttribKHR",               (void *)m_eglGetSyncAttribKHR },
+    { "eglDupNativeFenceFDANDROID",        (void *)m_eglDupNativeFenceFDANDROID },
     { "eglQueryDmaBufFormatsEXT",          (void *)m_eglQueryDmaBufFormatsEXT },
     { "eglQueryDmaBufModifiersEXT",        (void *)m_eglQueryDmaBufModifiersEXT },
     { "eglQueryDisplayAttribEXT",          (void *)m_eglQueryDisplayAttribEXT },

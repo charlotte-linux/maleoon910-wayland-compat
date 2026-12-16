@@ -13,7 +13,7 @@
 
 ---
 
-## 工作原理（v1.3.3 原生插件 + Flatpak GL 扩展架构）
+## 工作原理（v1.3.4 原生插件 + Flatpak GL 扩展架构）
 
 华为 Maleoon 910 的原厂闭源用户态驱动（`libGFX_hisi.so.0.8.0` / `libhvgr.so`）最初面向旧版 Wayland/UKUI 环境构建。本项目彻底放弃了容易与 Mesa/GLX 冲突的 `LD_LIBRARY_PATH` 覆盖，改用 Linux 标准图形插件接口与标准 Flatpak GL 扩展无缝接入系统图形栈：
 
@@ -21,7 +21,7 @@
    - 直接接入系统 `libglvnd`（原生 `libEGL.so.1`、`libGLESv2.so.2`、`libGL.so.1`、`libGLdispatch.so.0`），优先级排在 `50_mesa.json` 之前。
    - 仅接管 **Wayland (`EGL_PLATFORM_WAYLAND_KHR`)** 与 **Maleoon GBM (`EGL_PLATFORM_GBM_KHR`)** 平台，对 **X11 / XCB / Surfaceless / 非 Maleoon 设备** 以及 **X Server 进程（`X` / `Xorg` / `Xwayland` 等）** 显式返回 `EGL_NO_DISPLAY`，自动无缝回落至系统 Mesa（`50_mesa.json` / `libGLX_mesa.so.0` OpenGL 4.6），防止上游 Xorg `modesetting` + `glamor` 因缺少华为私有补丁而崩溃（修复 Debian/Ubuntu/Arch 等默认 X11 版 SDDM/LightDM/GDM 无法启动图形界面问题）。
    - 在线透明适配系统原生 `libwayland-egl.so.1`（ABI v3 `wl_egl_window`）与下文 `hisi-dpu_gbm.so` 的 GBM 句柄，无需替换 `libwayland-egl.so.1`。
-   - 补全 EGL 1.5 入口、`EGL_EXT_device_query` / `EGL_EXT_device_enumeration`（上报 `/dev/dri/card0` 与 `/dev/dri/renderD128`）、修复 `libGFX_hisi` 的 `eglQueryDmaBufFormatsEXT` / `eglQueryDmaBufModifiersEXT` 缺陷（回写 `*num_modifiers` 并为 RGB/RGBA 格式补齐 `DRM_FORMAT_MOD_LINEAR` `0x0`）、GLES2 扩展与 `#version 300 es` 着色器兼容修正（自动注入 `texture2D`、将 `#if` 中未定义的 `GL_OES_standard_derivatives` 转为 `defined(...)`、并将 `precision` 之后的滞后 `#extension` 提升至 `#version` 后并映射 `GL_OES_EGL_image_external_essl3`，修复 KWin 6.7.x / Debian Testing 在严格 GLSL 编译器下退回软件渲染的问题）、`GL_VERSION` 点分驱动版本后缀 `(Maleoon 0.8.0)`、aarch64 下 `glGetGraphicsResetStatus{ARB,EXT,KHR}` 别名（修复 Qt6 `QRhiGles2` 误报 `Context is lost`），以及 **精准 DMA-BUF FBO 隐式同步补丁**（因原厂 `/dev/hvgr0` + `dpu_drm` 在 `glFlush()` 时不会往导入的 `dpu_drm` DMA-BUF 挂载内核 `dma_resv` 围栏，仅在追踪到 `EGL_LINUX_DMA_BUF_EXT` 绑定的 FBO 被渲染后将对应 `glFlush()` 升级为 `glFinish()`，彻底根除 Chromium / Electron / Antigravity / VS Code 等 `GbmSurfacelessWayland` 应用的局部界面闪烁，无需手动追加 `--ui-disable-partial-swap`，且对 KWin 只读合成、PipeWire 录屏与普通 Wayland 应用零额外开销，支持 `MALEOON_NO_DMABUF_SYNC=1` 关闭）。
+   - 补全 EGL 1.5 入口、`EGL_EXT_device_query` / `EGL_EXT_device_enumeration`（上报 `/dev/dri/card0` 与 `/dev/dri/renderD128`）、修复 `libGFX_hisi` 的 `eglQueryDmaBufFormatsEXT` / `eglQueryDmaBufModifiersEXT` 缺陷（回写 `*num_modifiers` 并为 RGB/RGBA 格式补齐 `DRM_FORMAT_MOD_LINEAR` `0x0`）、GLES2 扩展与 `#version 300 es` 着色器兼容修正（自动注入 `texture2D`、将 `#if` 中未定义的 `GL_OES_standard_derivatives` 转为 `defined(...)`、并将 `precision` 之后的滞后 `#extension` 提升至 `#version` 后并映射 `GL_OES_EGL_image_external_essl3`，修复 KWin 6.7.x / Debian Testing 在严格 GLSL 编译器下退回软件渲染的问题）、`GL_VERSION` 点分驱动版本后缀 `(Maleoon 0.8.0)`、aarch64 下 `glGetGraphicsResetStatus{ARB,EXT,KHR}` 别名（修复 Qt6 `QRhiGles2` 误报 `Context is lost`），以及 **精准 DMA-BUF FBO 隐式同步 + Linux 6.0+ `EGL_ANDROID_native_fence_sync` 内核 `sync_file` 仿真**（因原厂 `/dev/hvgr0` 在 `glFlush()` 时不会往导入的 DMA-BUF 挂载内核 `dma_resv` 围栏，且现代 Chromium / Electron 在缺少 `EGL_ANDROID_native_fence_sync` 时会在单上下文 UI 帧中跳过 `glFlush()`；在 Linux 6.0+ 内核上通过 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` 自动探测并启用基于真实 `libGFX_hisi` `EGL_SYNC_FENCE_KHR` 与内核 `anon_inode:sync_file` 的 `EGL_ANDROID_native_fence_sync` 同步，配合按 FBO 追踪的 `glFlush -> glFinish` 与 `eglMakeCurrent` 切上下文刷空，彻底根除 Chromium / Electron / Antigravity / VS Code 在 5.10 与 6.18 内核下的局部界面闪烁，无需手动追加 `--ui-disable-partial-swap`，且对 KWin 合成、PipeWire 录屏与普通 Wayland 应用零额外开销，支持 `MALEOON_NO_DMABUF_SYNC=1` 关闭）。
    - 严格拒绝桌面 OpenGL profile（`EGL_CONTEXT_OPENGL_PROFILE_MASK = 0x30FD`）与非 `EGL_OPENGL_ES_API` 上下文请求。
 2. **原生 Mesa GBM 后端插件（`src/maleoon_gbm_backend.c` → `<libdir>/gbm/hisi-dpu_gbm.so`）**
    - 实现标准版本化 Mesa GBM Backend ABI v1（`gbmint_get_backend`，与 NVIDIA `nvidia-drm_gbm.so` 相同机制）。

@@ -8,7 +8,7 @@
 %global _build_id_links none
 
 Name:           maleoon910-wayland-compat
-Version:        1.3.3
+Version:        1.3.4
 Release:        1%{?dist}
 Summary:        Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compatibility layer
 License:        MIT and Proprietary
@@ -194,6 +194,12 @@ fi
 %config(noreplace) /etc/profile.d/kwin-hisi-drm.sh
 
 %changelog
+* Wed Dec 16 2026 maleoon910-wayland-compat contributors - 1.3.4-1
+- Add Linux 6.0+ kernel sync_file-backed EGL_ANDROID_native_fence_sync emulation in libEGL_maleoon910.so.0:
+  - Modern Chromium / Electron (GbmSurfacelessWayland + SkiaOutputDeviceBufferQueue) skips per-frame glFlush() on single-context UI frames when EGL_ANDROID_native_fence_sync is absent, bypassing v1.3.2's glFlush -> glFinish sync and causing partial-region UI flicker on fast KMS drivers such as Linux 6.18 charlotte-dpu.
+  - Probe once via DMA_BUF_IOCTL_EXPORT_SYNC_FILE on a temporary 4x4 GBM buffer to cache an immutable kernel-signaled anon_inode:sync_file (dma_fence_get_stub()); advertise EGL_ANDROID_native_fence_sync only when supported (Linux 6.0+), wrapping real libGFX_hisi EGL_SYNC_FENCE_KHR objects and waiting for GPU completion before exporting the sync_file fd (passing poll, SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, and KMS IN_FENCE_FD cleanly, with zero risk on Linux 5.10 where the probe cleanly returns ENOTTY).
+- Flush dirty DMA-BUF FBOs in m_eglMakeCurrent() before switching away to prevent unsynchronized writes across context switches.
+
 * Mon Dec 14 2026 maleoon910-wayland-compat contributors - 1.3.3-1
 - Fix KWin 6.7.x (e.g. Debian Testing / Forky Plasma 6.7.4) falling back to QPainter software rendering on Maleoon 910 due to strict GLSL ES 3.00 shader compilation errors (P0008 unknown identifier 'GL_OES_standard_derivatives' in #if, and P0001 #extension directive after non-preprocessor tokens such as precision highp float).
 - Enhance m_glShaderSource in libEGL_maleoon910.so.0 for #version 300/310/320 es shaders to rewrite bare GL_OES_standard_derivatives in #if/#elif to defined(GL_OES_standard_derivatives) and hoist late #extension directives right after #version (mapping GL_OES_EGL_image_external -> GL_OES_EGL_image_external_essl3 and dropping core GL_OES_standard_derivatives).

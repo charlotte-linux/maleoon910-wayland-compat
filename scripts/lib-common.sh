@@ -3,7 +3,7 @@
 # verify.sh, sync-flatpak-gl.sh) and installed to /usr/libexec/maleoon910-lib.sh.
 # MIT License — maleoon910-wayland-compat
 
-MALEOON_VERSION="1.3.3"
+MALEOON_VERSION="1.3.4"
 
 # Detect target distro library directory (for build / install).
 maleoon_detect_target_libdir() {
