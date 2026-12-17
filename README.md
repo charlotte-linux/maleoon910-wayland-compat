@@ -9,7 +9,7 @@
 >
 > **配套开源生态项目**：
 > - **Fedora TuneD CPU 调频方案**：[kirin9000c-fedora-tuning](https://github.com/meanlint/kirin9000c-fedora-tuning)（提供预打包通用 `noarch` RPM，修复 Fedora 默认 `tuned` 将麒麟 9000C 降频至 418 MHz 导致卡顿的问题，适用于希望保留 `tuned` / 电源模式切换的笔记本或桌面用户；**台式机无电池用户更好的选择是直接停用或卸载 `tuned` / `tuned-ppd`**，原厂内核本身即默认满频 `performance` + 原生 `cpuidle`）。
-> - **全发行版声卡音频路由修复**：[kirin9000c-linux-audio](https://github.com/meanlint/kirin9000c-linux-audio)（提供通用 `noarch` RPM / `_all.deb` / 通用脚本，原生接入 PipeWire ACP 与 PulseAudio，解决麒麟 9000C 声卡 DMA 卡死导致视频卡在第一帧及耳机/HDMI/DP 热插拔路由问题）。
+> - **全发行版声卡音频路由修复**：[kirin9000c-linux-audio](https://github.com/charlotte-linux/kirin9000c-linux-audio)（提供通用 `noarch` RPM / `_all.deb` / 通用脚本，原生接入 PipeWire ACP 与 PulseAudio，解决麒麟 9000C 声卡 DMA 卡死导致视频卡在第一帧及耳机/HDMI/DP 热插拔路由问题）。
 
 ---
 
@@ -91,7 +91,7 @@
 
 **情况 A：直接在原厂麒麟 / UOS 系统中提取并导出本地私有包**
 ```bash
-git clone https://github.com/meanlint/maleoon910-wayland-compat.git
+git clone https://github.com/charlotte-linux/maleoon910-wayland-compat.git
 cd maleoon910-wayland-compat
 ./scripts/extract-blobs.sh --from / --pack
 # 生成 dist/maleoon910-blobs-local.tar.gz（仅限本机跨分区自用，勿上传公开仓库）

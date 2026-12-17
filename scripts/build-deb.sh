@@ -102,7 +102,7 @@ Installed-Size: ${INSTALLED_KB}
 Depends: libegl1, libgles2, libgbm1, libwayland-client0, libwayland-server0, libwayland-egl1, libdrm2
 Recommends: mesa-utils, vulkan-tools
 Maintainer: maleoon910-wayland-compat contributors <noreply@github.com>
-Homepage: https://github.com/meanlint/maleoon910-wayland-compat
+Homepage: https://github.com/charlotte-linux/maleoon910-wayland-compat
 Description: Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compat layer
  Locally built package combining user-extracted Huawei Maleoon 910 GPU userspace
  libraries and firmware with a native GLVND EGL Vendor ICD, native Mesa GBM
