@@ -66,6 +66,10 @@ if [ -d "$BLOBS_DIR/usr/lib64/maleoon910" ]; then
         mkdir -p "${TARGET}/vendor/firmware"
         cp -a --no-preserve=ownership "$BLOBS_DIR/vendor/firmware/jmcp_riscv_cf.bin" "${TARGET}/vendor/firmware/"
     fi
+    if ! maleoon_dpkg_owned_by_other /lib/firmware/jmcp_riscv_cf.bin "$TARGET"; then
+        mkdir -p "${TARGET}/lib/firmware"
+        install -m 644 "$BLOBS_DIR/vendor/firmware/jmcp_riscv_cf.bin" "${TARGET}/lib/firmware/jmcp_riscv_cf.bin"
+    fi
 fi
 
 # Atomic-safe in-place DT_NEEDED patch on installed copies (never touches blobs/ or live mmap via temp copy + mv)

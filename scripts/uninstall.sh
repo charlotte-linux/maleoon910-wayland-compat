@@ -88,6 +88,9 @@ rm -f "${TARGET}/usr/bin/maleoon910-verify" "${TARGET}/usr/bin/maleoon910-run"
 if ! maleoon_dpkg_owned_by_other /vendor/firmware/jmcp_riscv_cf.bin "$TARGET"; then
     rm -f "${TARGET}/vendor/firmware/jmcp_riscv_cf.bin"
 fi
+if ! maleoon_dpkg_owned_by_other /lib/firmware/jmcp_riscv_cf.bin "$TARGET"; then
+    rm -f "${TARGET}/lib/firmware/jmcp_riscv_cf.bin"
+fi
 
 echo "[3/3] 刷新动态库缓存..."
 if [ -z "$TARGET" ]; then

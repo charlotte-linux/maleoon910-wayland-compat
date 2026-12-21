@@ -57,6 +57,7 @@ mkdir -p %{buildroot}%{_libdir}/maleoon910 \
 
 cp -a --no-preserve=ownership blobs/usr/lib64/maleoon910/. %{buildroot}%{_libdir}/maleoon910/
 cp -a --no-preserve=ownership blobs/vendor/firmware/jmcp_riscv_cf.bin %{buildroot}/vendor/firmware/
+install -Dm644 blobs/vendor/firmware/jmcp_riscv_cf.bin %{buildroot}/usr/lib/firmware/jmcp_riscv_cf.bin
 build/maleoon910-elf-patch \
     %{buildroot}%{_libdir}/maleoon910/libGFX_hisi.so.0.8.0 \
     %{buildroot}%{_libdir}/maleoon910/libhvgr.so
@@ -179,6 +180,7 @@ fi
 /usr/lib/systemd/system/maleoon910-flatpak-gl.service
 %dir /var/lib/maleoon910-wayland-compat
 /vendor/firmware/jmcp_riscv_cf.bin
+/usr/lib/firmware/jmcp_riscv_cf.bin
 %{_libdir}/libEGL_maleoon910.so.0
 %{_libdir}/gbm/hisi-dpu_gbm.so
 /usr/share/glvnd/egl_vendor.d/10_maleoon910.json

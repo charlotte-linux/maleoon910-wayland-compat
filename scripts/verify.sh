@@ -62,6 +62,7 @@ for f in \
     "${LIBDIR}/maleoon910/libmaleoon_wl_cli.so.0" \
     "${LIBDIR}/maleoon910/libvulkan_maleoon910.so" \
     /vendor/firmware/jmcp_riscv_cf.bin \
+    /lib/firmware/jmcp_riscv_cf.bin \
     /usr/share/glvnd/egl_vendor.d/10_maleoon910.json \
     "${LIBDIR}/libEGL_maleoon910.so.0" \
     "${LIBDIR}/gbm/hisi-dpu_gbm.so"; do

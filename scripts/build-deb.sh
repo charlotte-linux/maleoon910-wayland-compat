@@ -141,6 +141,14 @@ sync_shared_assets() {
         touch /var/lib/maleoon910-wayland-compat/managed-firmware
     fi
 
+    if maleoon_dpkg_owned_by_other /lib/firmware/jmcp_riscv_cf.bin && [ -f /lib/firmware/jmcp_riscv_cf.bin ]; then
+        rm -f /var/lib/maleoon910-wayland-compat/managed-lib-firmware
+    else
+        mkdir -p /lib/firmware
+        install -m 644 /usr/share/maleoon910-wayland-compat/firmware/jmcp_riscv_cf.bin /lib/firmware/jmcp_riscv_cf.bin
+        touch /var/lib/maleoon910-wayland-compat/managed-lib-firmware
+    fi
+
     if maleoon_dpkg_owned_by_other /etc/vulkan/icd.d/maleoon_vulkan.json && [ -f /etc/vulkan/icd.d/maleoon_vulkan.json ]; then
         rm -f /var/lib/maleoon910-wayland-compat/managed-vulkan-icd
     else
@@ -221,6 +229,12 @@ if [ "${1:-}" = "remove" ] || [ "${1:-}" = "purge" ]; then
             rm -f /vendor/firmware/jmcp_riscv_cf.bin
         fi
         rm -f /var/lib/maleoon910-wayland-compat/managed-firmware
+    fi
+    if [ -f /var/lib/maleoon910-wayland-compat/managed-lib-firmware ]; then
+        if ! maleoon_dpkg_owned_by_other /lib/firmware/jmcp_riscv_cf.bin; then
+            rm -f /lib/firmware/jmcp_riscv_cf.bin
+        fi
+        rm -f /var/lib/maleoon910-wayland-compat/managed-lib-firmware
     fi
     if [ -f /var/lib/maleoon910-wayland-compat/managed-vulkan-icd ]; then
         if ! maleoon_dpkg_owned_by_other /etc/vulkan/icd.d/maleoon_vulkan.json; then
