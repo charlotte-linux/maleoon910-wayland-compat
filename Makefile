@@ -29,6 +29,21 @@ WL_CLI_HDRS = \
 	src/maleoon_proc.h \
 	src/maleoon_ref_table.h
 
+GLVND_EGL_SRCS = \
+	src/maleoon_glvnd_egl.c \
+	src/maleoon_egl_platform.c \
+	src/maleoon_egl_dmabuf_sync.c \
+	src/maleoon_egl_sync.c \
+	src/maleoon_egl_gles_shims.c
+
+GLVND_EGL_HDRS = \
+	src/maleoon_glvnd_internal.h \
+	src/maleoon_drm.h \
+	src/maleoon_gbm_abi.h \
+	src/maleoon_proc.h \
+	src/maleoon_hisi_loader.h \
+	src/maleoon_hvgr_sync.h
+
 TARGETS = \
 	$(BUILD_DIR)/libm_drm.so \
 	$(BUILD_DIR)/libmaleoon_wl_cli.so.0 \
@@ -56,8 +71,8 @@ $(BUILD_DIR)/libvulkan_maleoon910.so: src/maleoon_vulkan_icd.c src/maleoon_proc.
 $(BUILD_DIR)/libmaleoon_kwin_drm_shim.so: src/maleoon_kwin_drm_shim.c src/maleoon_drm.h src/maleoon_proc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -Isrc -Wl,-soname,libmaleoon_kwin_drm_shim.so $< -ldl -o $@
 
-$(BUILD_DIR)/libEGL_maleoon910.so.0: src/maleoon_glvnd_egl.c src/maleoon_drm.h src/maleoon_gbm_abi.h src/maleoon_proc.h src/maleoon_hisi_loader.h src/maleoon_hvgr_sync.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(SHLIB_FLAGS) $(PLUGIN_DEFINES) -Isrc -Wl,-soname,libEGL_maleoon910.so.0 $< $(PLUGIN_LDFLAGS) -o $@
+$(BUILD_DIR)/libEGL_maleoon910.so.0: $(GLVND_EGL_SRCS) $(GLVND_EGL_HDRS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) $(PLUGIN_DEFINES) -Isrc -Wl,-soname,libEGL_maleoon910.so.0 $(GLVND_EGL_SRCS) $(PLUGIN_LDFLAGS) -o $@
 
 $(BUILD_DIR)/hisi-dpu_gbm.so: src/maleoon_gbm_backend.c src/maleoon_gbm_abi.h src/maleoon_proc.h src/maleoon_hisi_loader.h src/maleoon_hvgr_sync.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) $(PLUGIN_DEFINES) -Isrc -Wl,-soname,hisi-dpu_gbm.so $< $(PLUGIN_LDFLAGS) -o $@

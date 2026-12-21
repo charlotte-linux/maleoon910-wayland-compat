@@ -21,7 +21,7 @@
 - **Vulkan ICD 引导库（`src/maleoon_vulkan_icd.c` → `libvulkan_maleoon910.so`）**：
   - 由于上游 Vulkan Loader 调用 `dlopen()` 时不带 `RTLD_DEEPBIND`，通过薄封装以 `RTLD_LOCAL | RTLD_DEEPBIND` 加载 `libhvgr.so`，确保 Vulkan 应用在宿主与 Flatpak 下同样零 `LD_PRELOAD`。
 
-## 2. GLVND EGL Vendor ICD（`src/maleoon_glvnd_egl.c`）
+## 2. GLVND EGL Vendor ICD（`src/maleoon_glvnd_egl.c` + `src/maleoon_egl_*.c`）
 
 - **平台过滤与自动回落**：
   - 优先级排在 `50_mesa.json` 之前，仅接管 `EGL_PLATFORM_WAYLAND_KHR` 与 Maleoon `EGL_PLATFORM_GBM_KHR`；X11 / XCB / Surfaceless、非 Maleoon DRM 设备及 X Server 进程直接回落系统 Mesa。
