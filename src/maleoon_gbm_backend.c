@@ -20,6 +20,7 @@
 #define MALEOON_LOG_TAG "GBM-MALEOON"
 #include "maleoon_gbm_abi.h"
 #include "maleoon_hisi_loader.h"
+#include "maleoon_hvgr_sync.h"
 
 #define DRM_FORMAT_MOD_LINEAR  0ULL
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
@@ -457,6 +458,19 @@ static struct gbm_bo *m_surface_lock_front_buffer(struct gbm_surface *surf) {
     if (!s || !s->hisi_surf || !api->gbm_surface_lock_front_buffer) return NULL;
     void *hbo = api->gbm_surface_lock_front_buffer(s->hisi_surf);
     if (!hbo) return NULL;
+
+    /*
+     * On updated kirin9000c-hvgr-dkms, attach the active GPU CQ dma_fence to
+     * the scanout BO's dma_resv (DMA_RESV_USAGE_WRITE) so DRM atomic commits
+     * (drm_gem_plane_helper_prepare_fb) synchronize asynchronously in kernel.
+     */
+    if (maleoon_hvgr_sync_supported() && api->gbm_bo_get_fd) {
+        int bfd = api->gbm_bo_get_fd(hbo);
+        if (bfd >= 0) {
+            maleoon_hvgr_attach_dmabuf_fence(bfd, 1);
+            close(bfd);
+        }
+    }
 
     int free_slot = -1;
     for (int i = 0; i < MALEOON_GBM_SURF_MAX_BOS; i++) {

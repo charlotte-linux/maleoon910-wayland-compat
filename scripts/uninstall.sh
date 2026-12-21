@@ -35,7 +35,7 @@ else
     LIBDIRS=(/usr/lib64 /usr/lib/aarch64-linux-gnu /usr/lib)
 fi
 
-echo "[1/3] 卸载 Flatpak GL 扩展并移除 GLVND / GBM 插件、Plasma Wayland 配置与 udev/Vulkan 规则..."
+echo "[1/3] 卸载 Flatpak GL 扩展并移除 GLVND / GBM / Vulkan 插件与会话配置..."
 if [ -z "$TARGET" ] && [ -x /usr/libexec/maleoon910-sync-flatpak-gl ]; then
     /usr/libexec/maleoon910-sync-flatpak-gl uninstall --rpm-hook || true
 elif [ -n "$TARGET" ] && [ -x "${TARGET}/usr/libexec/maleoon910-sync-flatpak-gl" ]; then
@@ -53,17 +53,10 @@ rm -f \
     "${TARGET}/usr/lib/systemd/system/maleoon910-flatpak-gl.service" \
     "${TARGET}/usr/libexec/maleoon910-lib.sh" \
     "${TARGET}/usr/libexec/maleoon910-sync-flatpak-gl" \
-    "${TARGET}/usr/libexec/maleoon910-bin/plasma-keyboard" \
     "${TARGET}/usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin" \
     "${TARGET}/usr/share/glvnd/egl_vendor.d/10_maleoon910.json" \
-    "${TARGET}/etc/xdg/plasma-workspace/env/90-maleoon910.sh" \
-    "${TARGET}/etc/xdg/plasma-workspace/shutdown/90-maleoon910-cleanup.sh" \
-    "${TARGET}/etc/systemd/user/plasma-kwin_wayland.service.d/10-maleoon910.conf" \
     "${TARGET}/etc/systemd/user/plasma-kwin_wayland.service.d/11-maleoon910-no-ams.conf" \
     "${TARGET}/etc/systemd/user/plasma-kwin_wayland.service.d/11-maleoon910-ams.conf" \
-    "${TARGET}/etc/systemd/user/plasma-login-kwin_wayland.service.d/10-maleoon910.conf" \
-    "${TARGET}/etc/systemd/user/plasma-login.service.d/10-maleoon910.conf" \
-    "${TARGET}/etc/systemd/user/plasma-wallpaper.service.d/10-maleoon910.conf" \
     "${TARGET}/etc/udev/rules.d/99-hvgr-maleoon.rules" \
     "${TARGET}/etc/ld.so.conf.d/99-maleoon910.conf"
 
@@ -87,12 +80,7 @@ else
     echo "提示: 已保留 KWIN_DRM_USE_MODIFIERS=0（及 KWin <= 6.3 下的 KWIN_DRM_NO_AMS=1 回退配置），"
     echo "      避免麒麟 9000C 原厂 hisi-dpu 内核退回开源 Mesa 后 KWin 6 Wayland 黑屏（如需彻底删除请追加 --purge）。"
 fi
-rmdir \
-    "${TARGET}/usr/libexec/maleoon910-bin" \
-    "${TARGET}/etc/systemd/user/plasma-kwin_wayland.service.d" \
-    "${TARGET}/etc/systemd/user/plasma-login-kwin_wayland.service.d" \
-    "${TARGET}/etc/systemd/user/plasma-login.service.d" \
-    "${TARGET}/etc/systemd/user/plasma-wallpaper.service.d" 2>/dev/null || true
+rmdir "${TARGET}/etc/systemd/user/plasma-kwin_wayland.service.d" 2>/dev/null || true
 
 echo "[2/3] 移除状态目录、工具脚本与 GPU 固件..."
 rm -rf "${TARGET}/usr/share/maleoon910-wayland-compat" "${TARGET}/var/lib/maleoon910-wayland-compat"

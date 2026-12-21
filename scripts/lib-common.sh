@@ -3,7 +3,7 @@
 # verify.sh, sync-flatpak-gl.sh) and installed to /usr/libexec/maleoon910-lib.sh.
 # MIT License — maleoon910-wayland-compat
 
-MALEOON_VERSION="1.3.7"
+MALEOON_VERSION="2.0.0"
 
 # Detect target distro library directory (for build / install).
 maleoon_detect_target_libdir() {
@@ -113,10 +113,8 @@ maleoon_configure_kwin_ams() {
         mkdir -p "${target}/etc/systemd/user/plasma-kwin_wayland.service.d"
         cat > "${target}/etc/systemd/user/plasma-kwin_wayland.service.d/11-maleoon910-ams.conf" <<CONF
 [Service]
-# Clear UnsetEnvironment=LD_PRELOAD from 10-maleoon910.conf so ONLY the tiny
-# kwin_wayland DRM capability shim is preloaded (hisi/kirin DRM fds only,
-# self-stripped from LD_PRELOAD inside kwin_wayland so children stay clean).
-UnsetEnvironment=
+# KWin <= 6.3 only: preload the tiny DRM capability shim for vendor 5.10
+# hisi-dpu AMS support (self-stripped from LD_PRELOAD inside kwin_wayland).
 Environment="LD_PRELOAD=${libdir}/maleoon910-gles/libmaleoon_kwin_drm_shim.so"
 CONF
         if [ -x "$bin" ] && command -v setcap >/dev/null 2>&1; then
@@ -125,6 +123,7 @@ CONF
         return 0
     else
         rm -f "${target}/etc/systemd/user/plasma-kwin_wayland.service.d/11-maleoon910-ams.conf"
+        rmdir "${target}/etc/systemd/user/plasma-kwin_wayland.service.d" 2>/dev/null || true
         maleoon_restore_kwin_cap "$target"
         return 1
     fi
@@ -146,7 +145,7 @@ CONF
     return 1
 }
 
-# Remove obsolete paths from earlier v1.0.x / v1.2.x layouts.
+# Remove obsolete paths from earlier v1.x LD_PRELOAD layouts on upgrade/install.
 maleoon_cleanup_legacy_paths() {
     local target="${1:-}" libdir="${2:-}"
     target="${target%/}"
@@ -154,12 +153,25 @@ maleoon_cleanup_legacy_paths() {
         rm -f "${target}${libdir}/maleoon910-gles/libEGL.so.1" \
               "${target}${libdir}/maleoon910-gles/libGLESv2.so.2" \
               "${target}${libdir}/maleoon910-gles/libgbm.so.1" \
-              "${target}${libdir}/maleoon910-gles/libwayland-egl.so.1"
+              "${target}${libdir}/maleoon910-gles/libwayland-egl.so.1" \
+              "${target}${libdir}/maleoon910-gles/libmaleoon_wl_shim.so" \
+              "${target}${libdir}/maleoon910-gles/libmaleoon_wl_bridge.so"
         rm -rf "${target}${libdir}/maleoon910-gles/src"
     fi
     rm -f "${target}/usr/libexec/maleoon910-plasma-keyboard" \
-          "${target}/usr/libexec/maleoon910-kwin-ams/kwin_wayland"
-    rmdir "${target}/usr/libexec/maleoon910-kwin-ams" 2>/dev/null || true
+          "${target}/usr/libexec/maleoon910-bin/plasma-keyboard" \
+          "${target}/usr/libexec/maleoon910-kwin-ams/kwin_wayland" \
+          "${target}/etc/xdg/plasma-workspace/env/90-maleoon910.sh" \
+          "${target}/etc/xdg/plasma-workspace/shutdown/90-maleoon910-cleanup.sh" \
+          "${target}/etc/systemd/user/plasma-kwin_wayland.service.d/10-maleoon910.conf" \
+          "${target}/etc/systemd/user/plasma-login-kwin_wayland.service.d/10-maleoon910.conf" \
+          "${target}/etc/systemd/user/plasma-login.service.d/10-maleoon910.conf" \
+          "${target}/etc/systemd/user/plasma-wallpaper.service.d/10-maleoon910.conf"
+    rmdir "${target}/usr/libexec/maleoon910-kwin-ams" \
+          "${target}/usr/libexec/maleoon910-bin" \
+          "${target}/etc/systemd/user/plasma-login-kwin_wayland.service.d" \
+          "${target}/etc/systemd/user/plasma-login.service.d" \
+          "${target}/etc/systemd/user/plasma-wallpaper.service.d" 2>/dev/null || true
 }
 
 # Rewrite /usr/lib64 placeholder in installed config files for multiarch LIBDIR.
@@ -168,9 +180,7 @@ maleoon_rewrite_libdir_configs() {
     root="${root%/}"
     [ "$libdir" != "/usr/lib64" ] || return 0
     for cfg in \
-        "${root}/etc/ld.so.conf.d/99-maleoon910.conf" \
-        "${root}/etc/systemd/user/plasma-login.service.d/10-maleoon910.conf" \
-        "${root}/etc/systemd/user/plasma-wallpaper.service.d/10-maleoon910.conf"; do
+        "${root}/etc/ld.so.conf.d/99-maleoon910.conf"; do
         [ -f "$cfg" ] && sed -i "s|/usr/lib64|${libdir}|g" "$cfg"
     done
 }
@@ -183,23 +193,16 @@ maleoon_check_repo_files() {
         config/environment.d/90-kwin-hisi-drm.conf \
         config/ld.so.conf.d/99-maleoon910.conf \
         config/profile.d/kwin-hisi-drm.sh \
-        config/systemd/user/plasma-kwin_wayland.service.d/10-maleoon910.conf \
-        config/systemd/user/plasma-login-kwin_wayland.service.d/10-maleoon910.conf \
-        config/systemd/user/plasma-login.service.d/10-maleoon910.conf \
-        config/systemd/user/plasma-wallpaper.service.d/10-maleoon910.conf \
         config/systemd-system/maleoon910-flatpak-gl.service \
         config/udev/rules.d/99-hvgr-maleoon.rules \
         config/vulkan/icd.d/maleoon_vulkan.json \
-        config/xdg/plasma-workspace/env/90-maleoon910.sh \
-        config/xdg/plasma-workspace/shutdown/90-maleoon910-cleanup.sh \
         scripts/lib-common.sh \
         scripts/maleoon910-run.sh \
         scripts/verify.sh \
-        scripts/sync-flatpak-gl.sh \
-        scripts/plasma-keyboard-wrapper.sh; do
+        scripts/sync-flatpak-gl.sh; do
         if [ ! -f "${repo_dir}/${req}" ]; then
-            echo "错误: 仓库文件缺失: ${repo_dir}/${req}（请重新拉取完整仓库）" >&2
-            return 1
+            echo "错误: 仓库缺少必需文件 ${req}" >&2
+            exit 1
         fi
     done
 }

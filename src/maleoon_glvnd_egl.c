@@ -34,6 +34,7 @@
 #include "maleoon_drm.h"
 #include "maleoon_gbm_abi.h"
 #include "maleoon_hisi_loader.h"
+#include "maleoon_hvgr_sync.h"
 
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
@@ -161,6 +162,7 @@ struct hisi_egl_api {
     EGLBoolean (*eglBindAPI)(EGLenum);
     EGLSurface (*eglCreateWindowSurface)(EGLDisplay, EGLConfig, void *, const EGLint *);
     EGLSurface (*eglCreatePixmapSurface)(EGLDisplay, EGLConfig, void *, const EGLint *);
+    EGLBoolean (*eglDestroySurface)(EGLDisplay, EGLSurface);
     EGLImageKHR (*eglCreateImageKHR)(EGLDisplay, EGLContext, EGLenum, void *, const EGLint *);
     EGLBoolean (*eglDestroyImageKHR)(EGLDisplay, EGLImageKHR);
     EGLSyncKHR (*eglCreateSyncKHR)(EGLDisplay, EGLenum, const EGLint *);
@@ -169,6 +171,9 @@ struct hisi_egl_api {
     EGLint (*eglWaitSyncKHR)(EGLDisplay, EGLSyncKHR, EGLint);
     EGLBoolean (*eglGetSyncAttribKHR)(EGLDisplay, EGLSyncKHR, EGLint, EGLint *);
     EGLBoolean (*eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+    EGLBoolean (*eglSwapBuffers)(EGLDisplay, EGLSurface);
+    EGLBoolean (*eglSwapBuffersWithDamageKHR)(EGLDisplay, EGLSurface, const EGLint *, EGLint);
+    EGLBoolean (*eglSwapBuffersWithDamageEXT)(EGLDisplay, EGLSurface, const EGLint *, EGLint);
     EGLDisplay (*eglGetPlatformDisplayEXT)(EGLenum, void *, const EGLint *);
     EGLSurface (*eglCreatePlatformWindowSurfaceEXT)(EGLDisplay, EGLConfig, void *, const EGLint *);
     EGLBoolean (*eglQueryDmaBufFormatsEXT)(EGLDisplay, EGLint, EGLint *, EGLint *);
@@ -219,6 +224,7 @@ static void init_egl_api_once(void) {
     LOAD_SYM(eglBindAPI);
     LOAD_SYM(eglCreateWindowSurface);
     LOAD_SYM(eglCreatePixmapSurface);
+    LOAD_SYM(eglDestroySurface);
     LOAD_SYM(eglCreateImageKHR);
     LOAD_SYM(eglDestroyImageKHR);
     LOAD_SYM(eglCreateSyncKHR);
@@ -227,6 +233,7 @@ static void init_egl_api_once(void) {
     LOAD_SYM(eglWaitSyncKHR);
     LOAD_SYM(eglGetSyncAttribKHR);
     LOAD_SYM(eglMakeCurrent);
+    LOAD_SYM(eglSwapBuffers);
     LOAD_SYM(wl_egl_window_create);
     LOAD_SYM(wl_egl_window_resize);
     LOAD_SYM(wl_egl_window_destroy);
@@ -257,6 +264,8 @@ static void init_egl_api_once(void) {
         LOAD_EXT(eglCreatePlatformWindowSurfaceEXT);
         LOAD_EXT(eglQueryDmaBufFormatsEXT);
         LOAD_EXT(eglQueryDmaBufModifiersEXT);
+        LOAD_EXT(eglSwapBuffersWithDamageKHR);
+        LOAD_EXT(eglSwapBuffersWithDamageEXT);
         if (!g_api.glEGLImageTargetTexture2DOES) LOAD_EXT(glEGLImageTargetTexture2DOES);
         if (!g_api.glEGLImageTargetRenderbufferStorageOES) LOAD_EXT(glEGLImageTargetRenderbufferStorageOES);
 #undef LOAD_EXT
@@ -953,8 +962,10 @@ struct maleoon_native_sync {
     int is_import;
     int fd;
     int waited;
+    int has_hvgr_seq;
     pthread_t creator_tid;
     uint64_t create_finish_seq;
+    uint64_t create_hvgr_seq;
     EGLSyncKHR inner;
 };
 
@@ -990,6 +1001,7 @@ static void init_signaled_sync_fd_once(void) {
 }
 
 static inline int native_fence_supported(void) {
+    if (maleoon_hvgr_sync_supported()) return 1;
     pthread_once(&g_sync_fd_once, init_signaled_sync_fd_once);
     return g_signaled_sync_fd >= 0;
 }
@@ -1064,16 +1076,15 @@ static const char *m_eglQueryString(EGLDisplay dpy, EGLint name) {
     }
 
     /*
-     * Advertise EGL_ANDROID_native_fence_sync to Wayland/GBM clients (so
-     * Chromium/Electron GbmSurfacelessWayland flushes per-frame DMA-BUFs), but
-     * omit it from Wayland KMS compositors' extension string: our export path
-     * is synchronous-blocking, which causes KWin Overview/OffscreenData to
-     * stall its main thread 10+ times/frame and bypass its single pre-scanout
-     * glFinish(). m_eglCreateSyncKHR + m_eglWaitSync still accept imported
-     * EGL_SYNC_NATIVE_FENCE_ANDROID fds unconditionally so client explicit
-     * sync (wp_linux_drm_syncobj_v1) continues to work in compositors.
+     * Advertise EGL_ANDROID_native_fence_sync to Wayland/GBM clients.
+     * When kirin9000c-hvgr-dkms exposes HVGR_IOCTL_EXPORT_CQ_SYNC_FD, export
+     * is truly asynchronous (zero glFinish stalls), so advertise it to Wayland
+     * KMS compositors (KWin 6) as well! On older kernels without CQ sync export,
+     * omit it from compositors' extension string so KWin avoids synchronous
+     * main-thread stalls while still accepting imported client sync_file fds.
      */
-    if (name != EGL_EXTENSIONS || !native_fence_supported() || maleoon_is_wayland_compositor()) return s;
+    if (name != EGL_EXTENSIONS || !native_fence_supported()) return s;
+    if (maleoon_is_wayland_compositor() && !maleoon_hvgr_sync_supported()) return s;
 
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static char *cached_src = NULL;
@@ -1127,6 +1138,7 @@ static EGLSyncKHR m_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint 
             s->is_import = 0;
             s->creator_tid = pthread_self();
             s->create_finish_seq = tls_finish_seq;
+            s->has_hvgr_seq = maleoon_hvgr_query_seq(&s->create_hvgr_seq);
             s->inner = api->eglCreateSyncKHR ? api->eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL) : EGL_NO_SYNC;
             if (!s->inner) {
                 pthread_mutex_lock(&g_nsync_lock);
@@ -1134,6 +1146,10 @@ static EGLSyncKHR m_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint 
                 s->magic = 0;
                 pthread_mutex_unlock(&g_nsync_lock);
                 return EGL_NO_SYNC;
+            }
+            if (s->has_hvgr_seq && api->glFlush) {
+                /* Kick libGFX_hisi's gpu-work-server asynchronously (non-blocking) */
+                api->glFlush();
             }
         }
         return (EGLSyncKHR)s;
@@ -1276,9 +1292,9 @@ static EGLBoolean m_eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint 
 }
 
 static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
-    int is_ours = 0, is_import = 0, fd = -1, waited = 0;
+    int is_ours = 0, is_import = 0, fd = -1, waited = 0, has_hvgr_seq = 0;
     pthread_t creator_tid = 0;
-    uint64_t create_finish_seq = 0;
+    uint64_t create_finish_seq = 0, create_hvgr_seq = 0;
     EGLSyncKHR inner = EGL_NO_SYNC;
     pthread_mutex_lock(&g_nsync_lock);
     struct maleoon_native_sync *s = nsync_from_handle_locked(sync);
@@ -1287,8 +1303,10 @@ static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
         is_import = s->is_import;
         fd = s->fd;
         waited = s->waited;
+        has_hvgr_seq = s->has_hvgr_seq;
         creator_tid = s->creator_tid;
         create_finish_seq = s->create_finish_seq;
+        create_hvgr_seq = s->create_hvgr_seq;
         inner = s->inner;
     }
     pthread_mutex_unlock(&g_nsync_lock);
@@ -1299,6 +1317,27 @@ static EGLint m_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
     if (is_import) {
         return (fd >= 0) ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
     }
+
+    /* Fast path: real asynchronous kernel hvgr CQ dma_fence sync_file (zero glFinish!) */
+    if (maleoon_hvgr_sync_supported()) {
+        int already_finished = waited || (pthread_equal(pthread_self(), creator_tid) &&
+                                          tls_finish_seq != create_finish_seq);
+        if (!already_finished && inner) {
+            const struct hisi_egl_api *api = egl_api();
+            if (api->eglClientWaitSyncKHR &&
+                api->eglClientWaitSyncKHR(dpy, inner, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0) ==
+                    EGL_CONDITION_SATISFIED_KHR) {
+                already_finished = 1;
+            }
+        }
+        uint32_t fl = (!already_finished && has_hvgr_seq) ? HVGR_CQ_SYNC_FLAG_WAIT_SUBMIT : 0U;
+        int sfd = maleoon_hvgr_export_sync_fd(fl, -1, create_hvgr_seq, NULL);
+        if (sfd >= 0) {
+            tls_dmabuf_fbo_dirty = 0;
+            return sfd;
+        }
+    }
+
     if (!waited) {
         int already_finished = (pthread_equal(pthread_self(), creator_tid) &&
                                 tls_finish_seq != create_finish_seq);
@@ -1716,6 +1755,155 @@ static EGLBoolean m_eglTerminate(EGLDisplay dpy) {
     return ok;
 }
 
+/*
+ * Synchronize libGFX_hisi's async background wl_surface.attach + commit with
+ * eglSwapBuffers* on Wayland displays. This prevents toolkits (Qt6/plasmashell
+ * popups) from hiding/unmapping/recreating an xdg_surface before the frame
+ * commit leaves libGFX_hisi's worker thread, eliminating xdg_surface error 3
+ * at the root cause without requiring LD_PRELOAD on the host process.
+ */
+struct wl_commit_sync_api {
+    uint64_t (*commit_seq_for)(void *);
+    int (*wait_commit_for)(void *, uint64_t, int);
+    int disabled;
+};
+static struct wl_commit_sync_api g_wl_sync;
+static pthread_once_t g_wl_sync_once = PTHREAD_ONCE_INIT;
+
+#define MAX_WL_SURF_MAP 128
+static struct { EGLSurface egl_surf; void *wl_surf; } g_wl_surf_map[MAX_WL_SURF_MAP];
+static pthread_mutex_t g_wl_surf_map_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *extract_wl_surface(void *native_win) {
+    if (!native_win) return NULL;
+    struct upstream_wl_egl_window *w = (struct upstream_wl_egl_window *)native_win;
+    if (w->version == WL_EGL_WINDOW_VERSION && w->surface != NULL &&
+        w->width > 0 && w->height > 0 && w->width < 32768 && w->height < 32768) {
+        return w->surface;
+    }
+    return NULL;
+}
+
+static void record_wl_surf(EGLSurface egl_surf, void *wl_surf) {
+    if (!egl_surf || !wl_surf) return;
+    pthread_mutex_lock(&g_wl_surf_map_mu);
+    int free_slot = -1;
+    for (int i = 0; i < MAX_WL_SURF_MAP; i++) {
+        if (g_wl_surf_map[i].egl_surf == egl_surf) {
+            g_wl_surf_map[i].wl_surf = wl_surf;
+            pthread_mutex_unlock(&g_wl_surf_map_mu);
+            return;
+        }
+        if (!g_wl_surf_map[i].egl_surf && free_slot < 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        g_wl_surf_map[free_slot].egl_surf = egl_surf;
+        g_wl_surf_map[free_slot].wl_surf = wl_surf;
+    }
+    pthread_mutex_unlock(&g_wl_surf_map_mu);
+}
+
+static void forget_wl_surf(EGLSurface egl_surf) {
+    if (!egl_surf) return;
+    pthread_mutex_lock(&g_wl_surf_map_mu);
+    for (int i = 0; i < MAX_WL_SURF_MAP; i++) {
+        if (g_wl_surf_map[i].egl_surf == egl_surf) {
+            g_wl_surf_map[i].egl_surf = NULL;
+            g_wl_surf_map[i].wl_surf = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_wl_surf_map_mu);
+}
+
+static void *lookup_wl_surf(EGLSurface egl_surf) {
+    if (!egl_surf) return NULL;
+    void *ws = NULL;
+    pthread_mutex_lock(&g_wl_surf_map_mu);
+    for (int i = 0; i < MAX_WL_SURF_MAP; i++) {
+        if (g_wl_surf_map[i].egl_surf == egl_surf) {
+            ws = g_wl_surf_map[i].wl_surf;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_wl_surf_map_mu);
+    return ws;
+}
+
+static void init_wl_sync_once(void) {
+    const char *env = getenv("MALEOON_ASYNC_SWAP");
+    if (env && env[0] == '1') {
+        g_wl_sync.disabled = 1;
+        return;
+    }
+    void *wh = dlopen("libmaleoon_wl_cli.so.0", RTLD_LAZY | RTLD_NOLOAD);
+    if (wh) {
+        *(void **)(&g_wl_sync.commit_seq_for) = dlsym(wh, "maleoon_wl_commit_seq_for");
+        *(void **)(&g_wl_sync.wait_commit_for) = dlsym(wh, "maleoon_wl_wait_commit_for");
+    }
+}
+
+static inline uint64_t wl_swap_begin(EGLDisplay dpy, EGLSurface surf, void **wl_surf_out, int *want_wait) {
+    *want_wait = 0;
+    *wl_surf_out = NULL;
+    if (lookup_dpy_platform(dpy) != EGL_PLATFORM_WAYLAND_KHR) return 0;
+    pthread_once(&g_wl_sync_once, init_wl_sync_once);
+    if (g_wl_sync.disabled || !g_wl_sync.commit_seq_for || !g_wl_sync.wait_commit_for) return 0;
+    void *ws = lookup_wl_surf(surf);
+    *wl_surf_out = ws;
+    *want_wait = 1;
+    return g_wl_sync.commit_seq_for(ws);
+}
+
+static inline void wl_swap_end(int want_wait, void *wl_surf, uint64_t prev_seq, EGLBoolean ok) {
+    if (ok && want_wait && g_wl_sync.wait_commit_for) {
+        g_wl_sync.wait_commit_for(wl_surf, prev_seq, 40);
+    }
+}
+
+static EGLBoolean m_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+    const struct hisi_egl_api *api = egl_api();
+    if (!api->eglSwapBuffers) return EGL_FALSE;
+    int want_wait = 0;
+    void *ws = NULL;
+    uint64_t seq = wl_swap_begin(dpy, surf, &ws, &want_wait);
+    EGLBoolean ok = api->eglSwapBuffers(dpy, surf);
+    wl_swap_end(want_wait, ws, seq, ok);
+    return ok;
+}
+
+static EGLBoolean m_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf,
+                                                const EGLint *rects, EGLint n_rects) {
+    const struct hisi_egl_api *api = egl_api();
+    int want_wait = 0;
+    void *ws = NULL;
+    uint64_t seq = wl_swap_begin(dpy, surf, &ws, &want_wait);
+    EGLBoolean ok = api->eglSwapBuffersWithDamageKHR
+                        ? api->eglSwapBuffersWithDamageKHR(dpy, surf, rects, n_rects)
+                        : (api->eglSwapBuffers ? api->eglSwapBuffers(dpy, surf) : EGL_FALSE);
+    wl_swap_end(want_wait, ws, seq, ok);
+    return ok;
+}
+
+static EGLBoolean m_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surf,
+                                                const EGLint *rects, EGLint n_rects) {
+    const struct hisi_egl_api *api = egl_api();
+    int want_wait = 0;
+    void *ws = NULL;
+    uint64_t seq = wl_swap_begin(dpy, surf, &ws, &want_wait);
+    EGLBoolean ok = api->eglSwapBuffersWithDamageEXT
+                        ? api->eglSwapBuffersWithDamageEXT(dpy, surf, rects, n_rects)
+                        : (api->eglSwapBuffers ? api->eglSwapBuffers(dpy, surf) : EGL_FALSE);
+    wl_swap_end(want_wait, ws, seq, ok);
+    return ok;
+}
+
+static EGLBoolean m_eglDestroySurface(EGLDisplay dpy, EGLSurface surf) {
+    forget_wl_surf(surf);
+    const struct hisi_egl_api *api = egl_api();
+    return api->eglDestroySurface ? api->eglDestroySurface(dpy, surf) : EGL_FALSE;
+}
+
 static EGLBoolean m_getSupportsAPI(EGLenum api) {
     return (api == EGL_OPENGL_ES_API) ? EGL_TRUE : EGL_FALSE;
 }
@@ -1812,25 +2000,36 @@ static EGLContext m_eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContex
 
 static EGLSurface m_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *win, const EGLint *attribs) {
     const struct hisi_egl_api *api = egl_api();
-    return api->eglCreateWindowSurface ? api->eglCreateWindowSurface(dpy, cfg, adapt_native_window(dpy, win), attribs) : EGL_NO_SURFACE;
+    void *ws = (lookup_dpy_platform(dpy) == EGL_PLATFORM_WAYLAND_KHR) ? extract_wl_surface(win) : NULL;
+    EGLSurface s = api->eglCreateWindowSurface ? api->eglCreateWindowSurface(dpy, cfg, adapt_native_window(dpy, win), attribs) : EGL_NO_SURFACE;
+    if (s != EGL_NO_SURFACE && ws) record_wl_surf(s, ws);
+    return s;
 }
 
 static EGLSurface m_eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *win,
                                                    const EGLAttrib *attribs) {
     EGLint buf[64];
     EGLint *a = convert_attribs(attribs, buf, 64);
+    void *ws = (lookup_dpy_platform(dpy) == EGL_PLATFORM_WAYLAND_KHR) ? extract_wl_surface(win) : NULL;
     void *hw = adapt_native_window(dpy, win);
     const struct hisi_egl_api *api = egl_api();
-    if (api->eglCreatePlatformWindowSurfaceEXT) return api->eglCreatePlatformWindowSurfaceEXT(dpy, cfg, hw, a);
-    return api->eglCreateWindowSurface ? api->eglCreateWindowSurface(dpy, cfg, hw, a) : EGL_NO_SURFACE;
+    EGLSurface s = api->eglCreatePlatformWindowSurfaceEXT
+                       ? api->eglCreatePlatformWindowSurfaceEXT(dpy, cfg, hw, a)
+                       : (api->eglCreateWindowSurface ? api->eglCreateWindowSurface(dpy, cfg, hw, a) : EGL_NO_SURFACE);
+    if (s != EGL_NO_SURFACE && ws) record_wl_surf(s, ws);
+    return s;
 }
 
 static EGLSurface m_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig cfg, void *win,
                                                       const EGLint *attribs) {
+    void *ws = (lookup_dpy_platform(dpy) == EGL_PLATFORM_WAYLAND_KHR) ? extract_wl_surface(win) : NULL;
     void *hw = adapt_native_window(dpy, win);
     const struct hisi_egl_api *api = egl_api();
-    if (api->eglCreatePlatformWindowSurfaceEXT) return api->eglCreatePlatformWindowSurfaceEXT(dpy, cfg, hw, attribs);
-    return api->eglCreateWindowSurface ? api->eglCreateWindowSurface(dpy, cfg, hw, attribs) : EGL_NO_SURFACE;
+    EGLSurface s = api->eglCreatePlatformWindowSurfaceEXT
+                       ? api->eglCreatePlatformWindowSurfaceEXT(dpy, cfg, hw, attribs)
+                       : (api->eglCreateWindowSurface ? api->eglCreateWindowSurface(dpy, cfg, hw, attribs) : EGL_NO_SURFACE);
+    if (s != EGL_NO_SURFACE && ws) record_wl_surf(s, ws);
+    return s;
 }
 
 static EGLSurface m_eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig cfg, void *pix,
@@ -2188,12 +2387,16 @@ static const struct { const char *name; void *fn; } g_proc_overrides[] = {
     { "eglTerminate",                      (void *)m_eglTerminate },
     { "eglQueryString",                    (void *)m_eglQueryString },
     { "eglMakeCurrent",                    (void *)m_eglMakeCurrent },
+    { "eglSwapBuffers",                    (void *)m_eglSwapBuffers },
+    { "eglSwapBuffersWithDamageKHR",       (void *)m_eglSwapBuffersWithDamageKHR },
+    { "eglSwapBuffersWithDamageEXT",       (void *)m_eglSwapBuffersWithDamageEXT },
     { "eglChooseConfig",                   (void *)m_eglChooseConfig },
     { "eglCreateContext",                  (void *)m_eglCreateContext },
     { "eglCreateWindowSurface",            (void *)m_eglCreateWindowSurface },
     { "eglCreatePlatformWindowSurface",    (void *)m_eglCreatePlatformWindowSurface },
     { "eglCreatePlatformWindowSurfaceEXT", (void *)m_eglCreatePlatformWindowSurfaceEXT },
     { "eglCreatePlatformPixmapSurface",    (void *)m_eglCreatePlatformPixmapSurface },
+    { "eglDestroySurface",                 (void *)m_eglDestroySurface },
     { "eglCreateImage",                    (void *)m_eglCreateImage },
     { "eglCreateImageKHR",                 (void *)m_eglCreateImageKHR },
     { "eglDestroyImage",                   (void *)m_eglDestroyImage },

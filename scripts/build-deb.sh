@@ -40,7 +40,7 @@ mkdir -p "$SRC_STAGE" "$PKG_ROOT/DEBIAN"
 
 cp -a --no-preserve=ownership "$REPO_DIR"/{LICENSE,README.md,Makefile,src,config,scripts,blobs} "$SRC_STAGE/"
 
-echo "[1/3] 编译 GLVND EGL ICD、Mesa GBM 后端插件与 Wayland 桥接库 (LIBDIR=${LIBDIR})..."
+echo "[1/3] 编译 GLVND EGL ICD、Mesa GBM 后端、Vulkan 引导库与闭源私有桥接库 (LIBDIR=${LIBDIR})..."
 make -C "$SRC_STAGE" LIBDIR="$LIBDIR" clean all
 
 echo "[2/3] 组装 Debian/Ubuntu (${ARCH}) 软件包目录结构..."
@@ -56,6 +56,10 @@ mkdir -p \
 
 cp -a --no-preserve=ownership "$SRC_STAGE/blobs/usr/lib64/maleoon910/." "${PKG_ROOT}${LIBDIR}/maleoon910/"
 chmod 755 "${PKG_ROOT}${LIBDIR}/maleoon910"
+"$SRC_STAGE/build/maleoon910-elf-patch" \
+    "${PKG_ROOT}${LIBDIR}/maleoon910/libGFX_hisi.so.0.8.0" \
+    "${PKG_ROOT}${LIBDIR}/maleoon910/libhvgr.so"
+
 # Keep firmware & Vulkan ICD templates in our own package namespace so dpkg never
 # collides with Kylin's hw-maleoon-910 package (required by linux-image-5.10.97-*-9000c).
 install -Dm644 "$SRC_STAGE/blobs/vendor/firmware/jmcp_riscv_cf.bin" \
@@ -68,23 +72,22 @@ install -Dm755 "$SRC_STAGE/build/libEGL_maleoon910.so.0" "${PKG_ROOT}${LIBDIR}/l
 install -Dm755 "$SRC_STAGE/build/hisi-dpu_gbm.so" "${PKG_ROOT}${LIBDIR}/gbm/hisi-dpu_gbm.so"
 install -Dm644 "$SRC_STAGE/config/glvnd/egl_vendor.d/10_maleoon910.json" "${PKG_ROOT}/usr/share/glvnd/egl_vendor.d/10_maleoon910.json"
 
-install -Dm755 "$SRC_STAGE/build/libmaleoon_wl_shim.so" "${PKG_ROOT}${LIBDIR}/maleoon910-gles/libmaleoon_wl_shim.so"
-install -Dm755 "$SRC_STAGE/build/libmaleoon_wl_bridge.so" "${PKG_ROOT}${LIBDIR}/maleoon910-gles/libmaleoon_wl_bridge.so"
+install -Dm755 "$SRC_STAGE/build/libm_drm.so" "${PKG_ROOT}${LIBDIR}/maleoon910/libm_drm.so"
+install -Dm755 "$SRC_STAGE/build/libmaleoon_wl_cli.so.0" "${PKG_ROOT}${LIBDIR}/maleoon910/libmaleoon_wl_cli.so.0"
+install -Dm755 "$SRC_STAGE/build/libvulkan_maleoon910.so" "${PKG_ROOT}${LIBDIR}/maleoon910/libvulkan_maleoon910.so"
 install -Dm755 "$SRC_STAGE/build/libmaleoon_kwin_drm_shim.so" "${PKG_ROOT}${LIBDIR}/maleoon910-gles/libmaleoon_kwin_drm_shim.so"
 
-for d in environment.d ld.so.conf.d profile.d systemd udev xdg; do
+for d in environment.d ld.so.conf.d profile.d udev; do
     mkdir -p "${PKG_ROOT}/etc/$d"
     cp -a --no-preserve=ownership "$SRC_STAGE/config/$d/." "${PKG_ROOT}/etc/$d/"
 done
 
 maleoon_rewrite_libdir_configs "$PKG_ROOT" "$LIBDIR"
-chmod 755 "${PKG_ROOT}/etc/xdg/plasma-workspace/shutdown/90-maleoon910-cleanup.sh"
 
 install -Dm644 "$SRC_STAGE/scripts/lib-common.sh" "${PKG_ROOT}/usr/libexec/maleoon910-lib.sh"
 install -Dm755 "$SRC_STAGE/scripts/maleoon910-run.sh" "${PKG_ROOT}/usr/bin/maleoon910-run"
 install -Dm755 "$SRC_STAGE/scripts/verify.sh" "${PKG_ROOT}/usr/bin/maleoon910-verify"
 install -Dm755 "$SRC_STAGE/scripts/sync-flatpak-gl.sh" "${PKG_ROOT}/usr/libexec/maleoon910-sync-flatpak-gl"
-install -Dm755 "$SRC_STAGE/scripts/plasma-keyboard-wrapper.sh" "${PKG_ROOT}/usr/libexec/maleoon910-bin/plasma-keyboard"
 install -Dm755 "$SRC_STAGE/build/maleoon910-kwin-margin" "${PKG_ROOT}/usr/lib/systemd/user-environment-generators/90-maleoon910-kwin-margin"
 install -Dm644 "$SRC_STAGE/config/systemd-system/maleoon910-flatpak-gl.service" "${PKG_ROOT}/usr/lib/systemd/system/maleoon910-flatpak-gl.service"
 install -Dm644 "$SRC_STAGE/README.md" "${PKG_ROOT}/usr/share/doc/maleoon910-wayland-compat/README.md"
@@ -103,22 +106,17 @@ Depends: libegl1, libgles2, libgbm1, libwayland-client0, libwayland-server0, lib
 Recommends: mesa-utils, vulkan-tools
 Maintainer: maleoon910-wayland-compat contributors <noreply@github.com>
 Homepage: https://github.com/charlotte-linux/maleoon910-wayland-compat
-Description: Kirin 9000C Maleoon 910 GPU native GLVND, Mesa GBM & Flatpak GL compat layer
+Description: Kirin 9000C Maleoon 910 GPU zero-LD_PRELOAD GLVND, Mesa GBM & Flatpak GL compat layer
  Locally built package combining user-extracted Huawei Maleoon 910 GPU userspace
  libraries and firmware with a native GLVND EGL Vendor ICD, native Mesa GBM
- backend plugin (hisi-dpu_gbm.so), zero-copy Wayland protocol bridge, and
- standard Flatpak GL extension (org.freedesktop.Platform.GL.host//1.4).
+ backend plugin (hisi-dpu_gbm.so), blob-private DT_NEEDED Wayland/DRM shims
+ (zero LD_PRELOAD across all Wayland compositors and Flatpak), and standard
+ Flatpak GL extension (org.freedesktop.Platform.GL.host//1.4).
 EOF
 
 cat > "$PKG_ROOT/DEBIAN/conffiles" <<'EOF'
 /etc/ld.so.conf.d/99-maleoon910.conf
 /etc/udev/rules.d/99-hvgr-maleoon.rules
-/etc/systemd/user/plasma-kwin_wayland.service.d/10-maleoon910.conf
-/etc/systemd/user/plasma-login-kwin_wayland.service.d/10-maleoon910.conf
-/etc/systemd/user/plasma-login.service.d/10-maleoon910.conf
-/etc/systemd/user/plasma-wallpaper.service.d/10-maleoon910.conf
-/etc/xdg/plasma-workspace/env/90-maleoon910.sh
-/etc/xdg/plasma-workspace/shutdown/90-maleoon910-cleanup.sh
 /etc/environment.d/90-kwin-hisi-drm.conf
 /etc/profile.d/kwin-hisi-drm.sh
 EOF
@@ -164,6 +162,7 @@ if [ "\${1:-}" != "configure" ]; then
     exit 0
 fi
 
+maleoon_cleanup_legacy_paths "" "${LIBDIR}"
 /sbin/ldconfig
 
 if command -v udevadm >/dev/null 2>&1; then
@@ -208,8 +207,6 @@ if [ "${1:-}" = "remove" ]; then
 fi
 EOF
 
-# postrm runs after package files (including /usr/libexec/maleoon910-lib.sh) have
-# been removed by dpkg, so embed lib-common.sh directly at build time (zero repo duplication).
 {
     printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' ''
     cat "$REPO_DIR/scripts/lib-common.sh"
